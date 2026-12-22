@@ -1,0 +1,1564 @@
+// X Chat (X's new DM transport: every encrypted chat, and the unencrypted chats X lists there
+// too): startup catch-up, live events over the library's websocket, gap repair, fetch_history.
+// Send is in x_chat_send.go, media download in x_chat_media.go.
+//
+// Only runs with the account's own keys (xchat "ready"). Without them the account is keyless
+// (CONTRACT.md §4): x.go never starts this, encrypted chats emit nothing, and send / history /
+// download on them fail x_encrypted_needs_passcode (checked here too, never trusted to the caller).
+//
+// Never: AddXChatPublicKey, CreateXChatDMKey, Juicebox Register / Delete, Logout, StreamClient,
+// mark-read or typing. Never logs keys, cookies, message text or conversation names.
+package main
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"go.mau.fi/util/ptr"
+
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/payload"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/response"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/types"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/methods"
+)
+
+// xChatLib is the part of the library client the X Chat transport uses. A seam so tests run
+// with a fake and no network.
+type xChatLib interface {
+	GetInitialXChatPage(ctx context.Context, v *payload.GetInitialXChatPageQueryVariables) (*response.GetInitialXChatPageQueryResponse, error)
+	GetInboxPageRequest(ctx context.Context, v *payload.GetInboxPageRequestQueryVariables) (*response.GetInboxPageRequestQueryResponse, error)
+	GetConversationPage(ctx context.Context, v *payload.GetConversationPageQueryVariables) (*response.GetConversationPageQueryResponse, error)
+	RefreshConversationKeys(ctx context.Context, conv string) error
+	SendEncryptedMessage(ctx context.Context, o twittermeow.SendEncryptedMessageOpts) (*response.SendMessageMutationResponse, error)
+	// The two calls below are for x_chat_send.go only (x_never_test.go): the signed unencrypted
+	// send into a chat X has no key for, and the accept of the message request a reply goes into.
+	SendUnencryptedMessage(ctx context.Context, o twittermeow.SendEncryptedMessageOpts) (*response.SendMessageMutationResponse, error)
+	AcceptMessageRequest(ctx context.Context, conv, otherUserID string) (*payload.MessageEvent, error)
+	UploadXChatMedia(ctx context.Context, conv, msgID string, b []byte, ttl time.Duration) (*twittermeow.XChatMediaUploadResult, error)
+	StartXChatWebsocket(ctx context.Context) error
+	SetXChatEventHandler(h twittermeow.XChatEventHandler)
+	SetXChatConnectHandler(h twittermeow.XChatConnectHandler)
+	SetXChatStateHandler(h twittermeow.XChatStateHandler)
+	SetXChatRuntimeGen(gen uint64)
+	SetXChatGapHandler(h twittermeow.XChatGapHandler)
+	SetConversationDataCallback(cb twittermeow.ConversationDataCallback)
+	// GetKeyManager is nil when the client has no key store: send refuses then, since the
+	// library would build an unencrypted message without one (crypto/message.go Build).
+	GetKeyManager() *crypto.KeyManager
+}
+
+// xChatProc is the library's X Chat event processor (decrypt, key fetch, sequence checkpoint).
+type xChatProc interface {
+	RetryFailedEventPersistence(ctx context.Context) error
+	ResolveInboxItemFailures(ctx context.Context, item *response.XChatInboxItem) error
+	SetSequenceIDCallback(cb twittermeow.SequenceIDCallback)
+	MaxHandledSequenceID() string
+	MarkConversationGapUnresolved(conv string)
+	SequenceCheckpointBlocked() bool
+	ConversationSequenceID(conv string) string
+	CapHandledSequenceID(limit string)
+	ProcessEncodedMessageEvents(ctx context.Context, encoded []string) error
+	ProcessKeyChangeEvents(ctx context.Context, item *response.XChatInboxItem) error
+	ProcessMessageAndReadEvents(ctx context.Context, item *response.XChatInboxItem, afterTS time.Time, afterSeq string) error
+}
+
+// newXChatLib gives the real client and its processor. A nil processor stays a nil interface.
+var newXChatLib = func(cl *twittermeow.Client) (xChatLib, xChatProc) {
+	if cl == nil {
+		return nil, nil
+	}
+	p := cl.GetXChatProcessor()
+	if p == nil {
+		return cl, nil
+	}
+	return cl, p
+}
+
+// xChatPace: the X Chat transport's limits. Package var so tests run in milliseconds.
+// The library's own pacing stays as is: token cached 5 min, keepalive 30 s, reconnect 1 s
+// doubling to 300 s, conversation-data calls shared per conversation with a failure kept 30 s.
+var xChatPace = struct {
+	deltaPages      int           // delta (since the checkpoint) inbox pages per catch-up, at most
+	snapshotPages   int           // snapshot inbox pages per catch-up, at most (20 chats each: 5,000 chats)
+	pageGap         time.Duration // between inbox pages at catch-up (jittered by a third: 2-4 s, CONTRACT §7)
+	callTimeout     time.Duration // one inbox / conversation page call, all retries in
+	gapEvents       int           // events asked for when repairing one conversation's gap
+	refreshFail     time.Duration // a failed (or keyless) key refresh is not retried for this long
+	lookHold        time.Duration // a chat X's conversation data showed without a key is not asked about again for this long
+	lookWait        time.Duration // how long a send waits for the library to hand over the conversation data it just fetched
+	mediaMax        int64         // largest media file downloaded
+	downloadTimeout time.Duration // one download, all in (the server waits 120 s)
+	sendTimeout     time.Duration // one send (upload included), all in
+	caughtWait      time.Duration // legacy waits this long for X Chat's first catch-up, then goes on
+	importSkips     int           // chats skipped in a row (errors) that end the first import
+	downGrace       time.Duration // a socket drop shorter than this is not reported
+	rateWait        time.Duration // a rate limit with no reset time waits this long
+}{
+	deltaPages: 50, snapshotPages: 250, pageGap: 3 * time.Second, callTimeout: 60 * time.Second,
+	gapEvents: 50, refreshFail: 30 * time.Second, lookHold: 10 * time.Minute, lookWait: 2 * time.Second,
+	mediaMax: 100 << 20, downloadTimeout: 100 * time.Second,
+	sendTimeout: 120 * time.Second, caughtWait: 20 * time.Minute, importSkips: 3,
+	downGrace: 20 * time.Second, rateWait: 5 * time.Minute,
+}
+
+// xChatMaxKeyVersion is what the reference asks with when it holds no key yet
+// (connector/backfill.go fetchXChatPage).
+const xChatMaxKeyVersion = "9223372036854775807"
+
+// xChatNewestSeq is the bound the newest page of a chat is asked with: X refuses the ask
+// without one (HTTP 422, "min_local_sequence_id must be defined"), and the reference sends
+// this (connector/backfill.go xchatBackfillMaxInt).
+const xChatNewestSeq = "9223372036854775807"
+
+// xChatStateSeq is the state.x key of the last X Chat sequence id the server got.
+const xChatStateSeq = "xchat_max_seq"
+
+// xChatAllMessages is the snapshot boundary given to the processor for an inbox snapshot item
+// of a chat we have sent nothing of yet. A zero boundary makes the library drop every message
+// and notice of the item (it leaves them to the reference's per-room backfill:
+// xchat_processor.go:1083-1092, 1616); nothing is before this one, so they all go out. Repeats
+// (snapshot item, then the chat's import page) are dropped by seen ("xc:"+seq) and the
+// server's external_id.
+var xChatAllMessages = time.Unix(1, 0)
+
+// xChatMark is the newest message of a chat sent to the server (the snapshot boundary).
+type xChatMark struct {
+	ts  time.Time
+	seq string
+}
+
+// xChat is the X Chat transport of one X account.
+type xChat struct {
+	c    *xConn
+	lib  xChatLib
+	proc xChatProc
+
+	started    atomic.Bool
+	up         atomic.Bool   // the socket is connected: key changes reach us as they happen
+	fullImport atomic.Bool   // backfilled was false at start: the first catch-up is a full import
+	caught     chan struct{} // closed after the first catch-up (inbox pages)
+	caughtUp   atomic.Bool   // set just before caught closes: events after it are live
+	caughtOnce sync.Once
+	imported   chan struct{} // closed after the first import (catch-up + one page per chat), even cut short
+	importDone atomic.Bool   // set just before imported closes (paired with xConn.legacyOff)
+	importCut  atomic.Bool   // the per-chat import stopped early: no backfill complete
+	catchMu    sync.Mutex    // one catch-up at a time
+	reached    atomic.Value  // string: where the last catch-up got to (onGap: newer is live)
+	legacyDone atomic.Bool   // legacy's import ended whole and gave up waiting for ours (waitImported)
+
+	mu          sync.Mutex
+	owned       map[string]bool          // our thread ids X Chat told us about
+	importList  []string                 // conversations (newest first) the first import pages
+	importSeen  map[string]bool          // conversations already in importList
+	newest      map[string]xChatMark     // thread -> newest message sent to the server
+	gapBusy     map[string]bool          // conversations whose gap is being repaired
+	refreshFail map[string]time.Time     // conversation -> last failed or keyless key refresh
+	refreshing  map[string]*xChatRefresh // conversation -> key refresh in flight
+	keyed       map[string]bool          // threads X has a conversation key for, ours to open or not (never unset)
+	trusted     map[string]bool          // thread -> what X Chat says: false = still a message request (true is never unset)
+	looks       map[string]time.Time     // thread -> when X's conversation data (keys included) was last handed over
+	lookWake    chan struct{}            // closed and replaced at each look
+	rateUntil   time.Time                // no catch-up request before this
+	downTimer   *time.Timer
+	upGen       uint64 // bumps at each state change; a late down timer checks it
+}
+
+func newXChat(c *xConn) *xChat {
+	var lib xChatLib
+	var proc xChatProc
+	if c != nil {
+		lib, proc = newXChatLib(c.client)
+	}
+	return newXChatWith(c, lib, proc)
+}
+
+func newXChatWith(c *xConn, lib xChatLib, proc xChatProc) *xChat {
+	return &xChat{c: c, lib: lib, proc: proc, caught: make(chan struct{}), imported: make(chan struct{}),
+		owned: map[string]bool{}, importSeen: map[string]bool{}, newest: map[string]xChatMark{},
+		gapBusy: map[string]bool{}, refreshFail: map[string]time.Time{}, refreshing: map[string]*xChatRefresh{},
+		keyed: map[string]bool{}, trusted: map[string]bool{}, looks: map[string]time.Time{}, lookWake: make(chan struct{})}
+}
+
+// status sets the X Chat source of the account status, never after Stop.
+func (x *xChat) status(st *AccountStatus) {
+	if !x.c.stopping.Load() {
+		x.c.setSource(xSrcXChat, st)
+	}
+}
+
+// mark keeps the newest message of a thread sent to the server.
+func (x *xChat) mark(thread string, evt types.TwitterEvent) {
+	m, ok := evt.(*types.Message)
+	if !ok || m.SequenceID == "" {
+		return
+	}
+	ts := methods.ParseMsecTimestamp(m.Time)
+	if ts.IsZero() {
+		return
+	}
+	x.mu.Lock()
+	if old, ok := x.newest[thread]; !ok || ts.After(old.ts) {
+		x.newest[thread] = xChatMark{ts: ts, seq: m.SequenceID}
+	}
+	x.mu.Unlock()
+}
+
+// boundary: what the processor may drop of a snapshot item (reference xchat_reconnect.go:300-306:
+// the newest message already bridged); all of it for a chat we have sent nothing of.
+func (x *xChat) boundary(thread string) (time.Time, string) {
+	x.mu.Lock()
+	m, ok := x.newest[thread]
+	x.mu.Unlock()
+	if !ok {
+		return xChatAllMessages, ""
+	}
+	return m.ts, m.seq
+}
+
+// keyless: no own keys, so nothing encrypted can be read or sent (CONTRACT.md §4).
+func (x *xChat) keyless() bool {
+	return x == nil || x.c == nil || x.c.store == nil || !x.c.store.hasOwnKeys()
+}
+
+// owns says whether a thread (ours) is an X Chat conversation.
+func (x *xChat) owns(thread string) bool {
+	if x == nil {
+		return false
+	}
+	x.mu.Lock()
+	o := x.owned[thread]
+	x.mu.Unlock()
+	return o || (x.c != nil && x.c.store != nil && x.c.store.isXChatConv(thread))
+}
+
+func (x *xChat) markOwned(thread string) {
+	x.mu.Lock()
+	x.owned[thread] = true
+	x.mu.Unlock()
+}
+
+// isImported: the first import finished (catch-up, then one page per chat).
+func (x *xChat) isImported() bool {
+	return x.importDone.Load()
+}
+
+// waitCaught waits for X Chat's first catch-up (its inbox pages processed, every chat learned,
+// so owns() knows every X Chat thread). true at once when X Chat is not running (no keys);
+// false = the connector stopped. After xChatPace.caughtWait (a socket that never connects) it
+// gives up with a Warn and answers true, so legacy is not held back for ever.
+func (x *xChat) waitCaught() bool {
+	ok, _ := x.waitCaughtFor()
+	return ok
+}
+
+// waitCaughtFor: waitCaught, and whether the catch-up is in (false = not running or gave up).
+func (x *xChat) waitCaughtFor() (ok, caught bool) {
+	if x == nil || x.c == nil {
+		return true, false
+	}
+	if !x.started.Load() {
+		return !x.c.stopping.Load(), false
+	}
+	t := time.NewTimer(xChatPace.caughtWait)
+	defer t.Stop()
+	select {
+	case <-x.caught:
+		return !x.c.stopping.Load(), true
+	case <-x.c.stop:
+		return false, false
+	case <-t.C:
+		x.c.log.Warn().Msg("x chat first catch-up still not in; going on without it")
+		return !x.c.stopping.Load(), false
+	}
+}
+
+// waitImported waits for X Chat's first import (catch-up, then one page per chat); false =
+// stopped, or the import was cut short (no backfill complete then: the next start imports
+// again). X Chat not running (no keys) is nothing to wait for. Two stages: the first catch-up
+// (at most caughtWait, as waitCaught), then the per-chat import, with no timer: it ends by
+// itself on every path (each page is bounded, errors stop it). A catch-up still not in after
+// caughtWait is false too: the import is not whole. importConvs then sends complete itself if
+// it ends whole later in this run (legacyDone).
+func (x *xChat) waitImported() bool {
+	ok, caught := x.waitCaughtFor()
+	if !ok {
+		return false
+	}
+	if !caught {
+		if x == nil || x.c == nil || !x.started.Load() {
+			return true // X Chat never runs here: legacy's import is the whole import
+		}
+		// Each side stores its own flag before it reads the other's, so one of the two sends.
+		x.legacyDone.Store(true)
+		return x.isImported() && !x.importCut.Load() && !x.c.stopping.Load()
+	}
+	select {
+	case <-x.imported:
+	case <-x.c.stop:
+		return false
+	}
+	return !x.importCut.Load() && !x.c.stopping.Load()
+}
+
+// endImport sends sync_progress backfill complete once per connector (legacy's importAll or
+// this transport, whichever ends the first import).
+func (x *xChat) endImport() {
+	if !x.c.stopping.Load() && x.c.backfilled.CompareAndSwap(false, true) {
+		x.c.emit(EvSyncProgress, map[string]any{"backfill": "complete"})
+	}
+}
+
+// legacyEnded: legacy answered 141 (X Chat only), so legacy's import never ends. If X Chat's
+// first import is already in (and whole), the import ends now; if not, importConvs ends it.
+func (x *xChat) legacyEnded() {
+	if x != nil && x.isImported() && !x.importCut.Load() {
+		x.endImport()
+	}
+}
+
+// ─── start ─────────────────────────────────────────────────────────────────
+
+// start runs the websocket (and through it the catch-up). Once per connector, only with own
+// keys, after xConn.Start (Stop's Disconnect closes the socket only once transports started).
+func (x *xChat) start() {
+	if x == nil || x.lib == nil || x.proc == nil || x.c.stopping.Load() || x.keyless() {
+		return
+	}
+	if !x.started.CompareAndSwap(false, true) {
+		return
+	}
+	// backfilled:false at begin_events (or a cut-short import before): this connector imports.
+	x.fullImport.Store(!x.c.backfilled.Load())
+	x.lib.SetXChatEventHandler(x.onEvent)
+	x.lib.SetConversationDataCallback(x.onConvData)
+	x.lib.SetXChatConnectHandler(x.onConnect)
+	x.lib.SetXChatStateHandler(x.onState)
+	x.lib.SetXChatGapHandler(x.onGap)
+	x.lib.SetXChatRuntimeGen(xGen)
+	go func() {
+		// Restricted at resume: the same wait legacy takes before its first try (legacyConnect).
+		if x.c.restrictedReason != "" && !x.c.sleep(xPace.restrictedWait) {
+			return
+		}
+		// Blocks until the first connect finished, the account is restricted, the token is
+		// refused for good, or Stop; the library keeps reconnecting by itself after that.
+		err := x.lib.StartXChatWebsocket(x.c.libCtx())
+		if err != nil && !x.c.stopping.Load() {
+			x.c.log.Warn().Str("error", xErrDetail(err)).Msg("x chat websocket did not start")
+			x.reportErr(err)
+		}
+	}()
+}
+
+// reportErr turns an X Chat failure into the account status (xClassify: only error 32 ends
+// the session).
+func (x *xChat) reportErr(err error) {
+	kind, _, until := xClassify(err, time.Now())
+	switch kind {
+	case xErrToken:
+		x.status(&AccountStatus{State: StateNeedsUser, Reason: "token_invalidated"})
+	case xErrLocked, xErrSuspended, xErrNotActive:
+		x.status(xRestricted(err))
+	case xErrRateLimited:
+		x.status(xWaiting("rate_limited", until))
+	default:
+		x.status(xWaiting("disconnected", time.Time{}))
+	}
+}
+
+// onState: the socket's health. gen is ours (xGen); another one is a stale socket.
+func (x *xChat) onState(gen uint64, st twittermeow.XChatSocketState, err error) {
+	if gen != xGen || x.c.stopping.Load() {
+		return
+	}
+	x.mu.Lock()
+	x.upGen++
+	g := x.upGen
+	if x.downTimer != nil {
+		x.downTimer.Stop()
+		x.downTimer = nil
+	}
+	x.mu.Unlock()
+	x.up.Store(st == twittermeow.XChatSocketConnected)
+	switch st {
+	case twittermeow.XChatSocketConnected:
+		x.status(&AccountStatus{State: StateConnected})
+	case twittermeow.XChatSocketBadCredentials:
+		x.reportErr(err)
+	default: // disconnected: reported only if it lasts (the library reconnects in 1 s first)
+		if err != nil {
+			if kind, _, _ := xClassify(err, time.Now()); kind != xErrOther {
+				x.reportErr(err)
+				return
+			}
+		}
+		x.mu.Lock()
+		x.downTimer = time.AfterFunc(xChatPace.downGrace, func() {
+			x.mu.Lock()
+			late := x.upGen != g
+			x.mu.Unlock()
+			if !late && !x.c.stopping.Load() {
+				x.status(xWaiting("disconnected", time.Time{}))
+			}
+		})
+		x.mu.Unlock()
+	}
+}
+
+// ─── catch-up (first connect and every reconnect) ──────────────────────────
+
+// onConnect: the reference's reconnect catch-up (connector/xchat_reconnect.go). Pages the
+// inbox from the last sequence id the server got (all of it the first time), lets the
+// processor decrypt and hand each event to onEvent, then releases the live events the socket
+// held meanwhile. An error makes the library drop this socket and reconnect with backoff.
+func (x *xChat) onConnect(ctx context.Context, drain twittermeow.XChatLiveDrain) (err error) {
+	x.catchMu.Lock()
+	defer x.catchMu.Unlock()
+	if x.c.stopping.Load() {
+		return errors.New("x connector stopped")
+	}
+	if !x.waitRate(ctx) {
+		return errors.New("x chat catch-up stopped")
+	}
+	// published: the checkpoint the server has, the saved one and nothing else (the reference
+	// asks from its saved value too, connector/client.go:345-360). Never the processor's own
+	// mark: that runs ahead of the save while an event is held back, and asking from it would
+	// skip what was held. What comes a second time is dropped by seen. The processor's mark is
+	// capped back to it whatever happens (reference xchat_reconnect.go:432-437), so no later
+	// save runs past events a failed catch-up never fetched ("" resets it: the whole inbox again).
+	published := x.c.stateValue(xChatStateSeq)
+	if x.fullImport.Load() && !x.caughtUp.Load() {
+		// First import (backfilled false): from the start of the inbox (snapshot), even with a
+		// checkpoint saved by an import that was cut short, or its chats never get their page.
+		published = ""
+	}
+	x.proc.SetSequenceIDCallback(nil) // nothing is saved while the catch-up runs
+	defer func() {
+		x.proc.CapHandledSequenceID(published)
+		x.proc.SetSequenceIDCallback(func(seq string) {
+			if seq != "" && !x.c.stopping.Load() {
+				x.c.saveState(xChatStateSeq, seq)
+			}
+		})
+	}()
+
+	maxSeq, err := x.catchUp(ctx, published)
+	if err != nil {
+		if ctx.Err() == nil && !x.c.stopping.Load() {
+			x.c.log.Warn().Str("error", xErrDetail(err)).Msg("x chat catch-up failed")
+			x.catchUpErr(err)
+		}
+		return xQuiet{err} // the library logs it, and hands it to onState
+	}
+	reached := published
+	if xSeqLess(reached, maxSeq) {
+		reached = maxSeq
+	}
+	x.reached.Store(reached) // before the drain: a held live event may ask for a gap repair
+	if err = drain(nil); err != nil {
+		return err
+	}
+	// Saved only after the drain and only when nothing is held back (failed events,
+	// unresolved gaps), like the reference (xchat_reconnect.go:515-521).
+	if !x.proc.SequenceCheckpointBlocked() && xSeqLess(published, maxSeq) {
+		x.c.saveState(xChatStateSeq, maxSeq)
+		published = maxSeq
+	}
+	first := false
+	x.caughtOnce.Do(func() { first = true; x.caughtUp.Store(true); close(x.caught) })
+	if first {
+		go x.importConvs()
+	}
+	x.c.maybeCookieUpdate()
+	return nil
+}
+
+// importConvs is the second half of the first import (backfilled false at start): one page
+// (50) of each chat the first catch-up found, newest chat first, through the account's shared
+// import gate (legacy's and X Chat's import requests are one stream: one request per 3-6 s,
+// CONTRACT §7), with legacy importConv's error rules. The snapshot pages only carry a chat's
+// newest few events; this brings the rest of a page, as history. Then imported closes, also
+// when cut short (nothing may hang on it), and complete is sent here when legacy will never
+// send it (X Chat only account) and the import is whole.
+func (x *xChat) importConvs() {
+	defer func() {
+		x.c.setSource(xSrcChatImport, nil) // its rate-limit waits end with it
+		x.importDone.Store(true)
+		close(x.imported)
+		if (x.c.legacyOff.Load() || x.legacyDone.Load()) && !x.importCut.Load() {
+			// legacyEnded covers a 141 that comes after this point.
+			x.endImport()
+		}
+	}()
+	x.mu.Lock()
+	list := x.importList
+	x.importList, x.importSeen = nil, nil
+	x.mu.Unlock()
+	if !x.fullImport.Load() {
+		return // already imported (begin_events backfilled true): the catch-up was all
+	}
+	skips := 0
+	for _, conv := range list {
+		ok, skipped := x.importConv(conv)
+		if !ok {
+			x.importCut.Store(true)
+			return
+		}
+		if !skipped {
+			skips = 0
+			continue
+		}
+		if skips++; skips >= xChatPace.importSkips {
+			x.c.log.Warn().Int("skipped", skips).Msg("x chat import ended: chats failing in a row")
+			x.importCut.Store(true)
+			return
+		}
+	}
+}
+
+// importConv fetches one chat's newest page. ok false = stop the import (stopped, the account
+// needs the user, restricted, or rate limited past xPace.rateTries); skipped = this chat
+// failed otherwise.
+func (x *xChat) importConv(conv string) (ok, skipped bool) {
+	thread := xThreadID(conv)
+	if !xValidThread(thread) || !x.member(thread) {
+		return true, false
+	}
+	for tries := 0; ; tries++ {
+		if !x.c.importGate(xPace.convGap) {
+			return false, false
+		}
+		pg, err := x.convPage(x.c.libCtx(), conv, "", xPace.importCount)
+		if err == nil {
+			if tries > 0 {
+				x.c.setSource(xSrcChatImport, nil)
+			}
+			x.emitPage(thread, pg.evs, "", "", true, true)
+			return true, false
+		}
+		if x.c.stopping.Load() {
+			return false, false
+		}
+		kind, _, until := xClassify(err, time.Now())
+		switch kind {
+		case xErrRateLimited:
+			// The import's own wait (its own source: legacy's import ending must not hide it): the socket stays up.
+			if until.IsZero() {
+				until = time.Now().Add(xChatPace.rateWait)
+			}
+			if tries+1 >= xPace.rateTries {
+				x.c.log.Warn().Msg("x chat import still rate limited; it ends here, unfinished")
+				return false, false
+			}
+			x.c.setSource(xSrcChatImport, xWaiting("rate_limited", until))
+			if !x.c.sleep(time.Until(until)) {
+				return false, false
+			}
+			continue
+		case xErrToken:
+			x.status(&AccountStatus{State: StateNeedsUser, Reason: "token_invalidated"})
+			return false, false
+		case xErrLocked, xErrSuspended:
+			x.status(xRestricted(err))
+			return false, false
+		}
+		x.c.log.Info().Str("error", xErrDetail(err)).Msg("x chat conversation skipped at import")
+		return true, true
+	}
+}
+
+// emitPage sends a conversation page's events after prev and before cur ("" = no bound).
+// once: each event goes out once (seen "xc:"+seq, shared with the live path); fetch_history
+// sends what it is asked for again (the server's external_id drops repeats). Group renames
+// inside a page are history: never sent as the current name. It gives the messages sent.
+func (x *xChat) emitPage(thread string, evs []xChatPageEvt, prev, cur string, history, once bool) int {
+	cx := x.convCtx(thread, history)
+	n := 0
+	for _, e := range evs {
+		if prev != "" && !xSeqLess(prev, e.seq) {
+			continue
+		}
+		if cur != "" && !xSeqLess(e.seq, cur) {
+			continue
+		}
+		if once && e.seq != "" && !x.c.seen.add("xc:"+e.seq) {
+			continue
+		}
+		for _, o := range xConvEvent(cx, e.evt) {
+			if _, ok := o.Payload.(*ChatState); ok {
+				continue
+			}
+			if o.Type == EvMessage {
+				n++
+			}
+			x.c.emitOut(o)
+		}
+		x.mark(thread, e.evt)
+	}
+	return n
+}
+
+// catchUpErr reports a catch-up failure; a rate limit also holds the next one back.
+func (x *xChat) catchUpErr(err error) {
+	kind, _, until := xClassify(err, time.Now())
+	if kind == xErrRateLimited {
+		// At least rateWait (5 min), even when X names an earlier reset (sidecar-review.md part 4).
+		if floor := time.Now().Add(xChatPace.rateWait); until.Before(floor) {
+			until = floor
+		}
+		x.mu.Lock()
+		x.rateUntil = until
+		x.mu.Unlock()
+	}
+	if kind != xErrOther {
+		x.reportErr(err)
+	}
+}
+
+// waitRate waits out a rate limit X gave the last catch-up; false = ctx ended or stopped.
+func (x *xChat) waitRate(ctx context.Context) bool {
+	x.mu.Lock()
+	until := x.rateUntil
+	x.mu.Unlock()
+	return x.wait(ctx, time.Until(until))
+}
+
+// wait sleeps d unless ctx ends or the connector stops; false then.
+func (x *xChat) wait(ctx context.Context, d time.Duration) bool {
+	if d > 0 {
+		t := time.NewTimer(d)
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			return false
+		case <-x.c.stop:
+			return false
+		}
+	}
+	return ctx.Err() == nil && !x.c.stopping.Load()
+}
+
+// pageGate: the pause before an inbox page after the first, and the read budget.
+func (x *xChat) pageGate(ctx context.Context) bool {
+	if !x.wait(ctx, jitter(xChatPace.pageGap, 1.0/3)) {
+		return false
+	}
+	if x.c.sg == nil {
+		return true
+	}
+	quit := make(chan struct{})
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-ctx.Done():
+		case <-x.c.stop:
+		case <-done:
+			return
+		}
+		close(quit)
+	}()
+	return x.c.sg.WaitRead(quit)
+}
+
+// catchUp pages the inbox (reference xchat_reconnect.go runXChatReconnectCatchup) from
+// published ("" = a snapshot of the whole inbox, newest chat first). It saves nothing: it gives
+// the sequence id the caller saves once the held live events are drained too.
+//
+// Bounded: a delta (events since the checkpoint) stops at xChatPace.deltaPages, and gives the
+// position it reached, so the next catch-up goes on from there. A snapshot stops at
+// snapshotPages (5,000 chats); the chats past it are not paged again (the next catch-up is a
+// delta): they come in when they next have news, or by fetch_history.
+func (x *xChat) catchUp(ctx context.Context, published string) (string, error) {
+	page, err := xChatCall(ctx, func(ctx context.Context) (response.XChatInboxPage, error) {
+		r, err := x.lib.GetInitialXChatPage(x.c.libLog.WithContext(ctx), payload.NewInitialXChatPageQueryVariables(published))
+		if err != nil {
+			return response.XChatInboxPage{}, err
+		}
+		if r == nil {
+			return response.XChatInboxPage{}, errors.New("x chat inbox answer empty")
+		}
+		if len(r.Errors) > 0 {
+			return response.XChatInboxPage{}, r.Errors[0]
+		}
+		return r.Data.GetInboxPage, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	maxSeq := ""
+	seen := map[string]bool{}
+	for pages := 1; ; pages++ {
+		if err := x.page(ctx, &page); err != nil {
+			return "", err
+		}
+		if s := ptr.Val(page.MaxUserSequenceID); xSeqLess(maxSeq, s) {
+			maxSeq = s
+		}
+		next, done, err := xChatNextCursor(&page)
+		if err != nil {
+			return "", err
+		}
+		if done {
+			break
+		}
+		key := next.MaxLocalSequenceID + "|" + next.CursorId + "|" + next.GraphSnapshotId
+		if seen[key] {
+			return "", errors.New("x chat inbox cursor did not move")
+		}
+		seen[key] = true
+		delta := page.MessageEventsCursor != nil
+		if delta && pages >= xChatPace.deltaPages {
+			x.c.log.Warn().Int("pages", pages).Msg("x chat catch-up page cap reached; the rest at the next one")
+			// The position reached, not the account's newest (MaxUserSequenceID): saving that
+			// would skip the events past the cap for good.
+			maxSeq = next.MaxLocalSequenceID
+			break
+		}
+		if !delta && pages >= xChatPace.snapshotPages {
+			x.c.log.Warn().Int("pages", pages).Msg("x chat inbox page cap reached; older chats not paged")
+			break
+		}
+		if !x.pageGate(ctx) {
+			return "", errors.New("x chat catch-up stopped")
+		}
+		page, err = xChatCall(ctx, func(ctx context.Context) (response.XChatInboxPage, error) {
+			r, err := x.lib.GetInboxPageRequest(x.c.libLog.WithContext(ctx), payload.NewInboxPageRequestQueryVariables(next))
+			if err != nil {
+				return response.XChatInboxPage{}, err
+			}
+			if r == nil {
+				return response.XChatInboxPage{}, errors.New("x chat inbox answer empty")
+			}
+			if len(r.Errors) > 0 {
+				return response.XChatInboxPage{}, r.Errors[0]
+			}
+			return r.Data.GetInboxPage, nil
+		})
+		if err != nil {
+			return "", err
+		}
+	}
+	return maxSeq, nil
+}
+
+// page feeds one inbox page to the processor: a delta page (events since the checkpoint) or a
+// snapshot page (the newest few events of up to 20 chats).
+func (x *xChat) page(ctx context.Context, page *response.XChatInboxPage) error {
+	if page.ErrorCode != "" {
+		return errors.New("x chat inbox error " + page.ErrorCode)
+	}
+	if len(page.Errors) > 0 {
+		return errors.New("x chat inbox page has errors")
+	}
+	if page.MessageEventsCursor != nil { // delta
+		if err := x.proc.RetryFailedEventPersistence(ctx); err != nil {
+			return err
+		}
+		return x.proc.ProcessEncodedMessageEvents(ctx, page.EncodedMessageEvents)
+	}
+	if err := x.proc.RetryFailedEventPersistence(ctx); err != nil {
+		return err
+	}
+	collect := x.fullImport.Load() && !x.caughtUp.Load()
+	for i := range page.Items {
+		item := &page.Items[i]
+		if item.ConversationUnavailable {
+			continue
+		}
+		conv := item.ConversationDetail.ConversationID
+		if conv == "" {
+			x.c.log.Warn().Msg("x chat inbox item without a conversation id; skipped")
+			continue
+		}
+		if !x.learn(item) {
+			continue // not a member: never fed
+		}
+		thread := xThreadID(conv)
+		if collect {
+			x.mu.Lock()
+			if !x.importSeen[thread] {
+				x.importSeen[thread] = true
+				x.importList = append(x.importList, conv)
+			}
+			x.mu.Unlock()
+		}
+		keyErr := x.proc.ProcessKeyChangeEvents(ctx, item)
+		if keyErr != nil {
+			x.proc.MarkConversationGapUnresolved(conv)
+		}
+		ts, seq := x.boundary(thread)
+		if err := x.proc.ProcessMessageAndReadEvents(ctx, item, ts, seq); err != nil {
+			return err
+		}
+		if keyErr == nil {
+			if err := x.proc.ResolveInboxItemFailures(ctx, item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// xChatNextCursor is the next inbox page's cursor (reference connector/client.go:690-725).
+func xChatNextCursor(p *response.XChatInboxPage) (*payload.XChatCursor, bool, error) {
+	if c := p.MessageEventsCursor; c != nil {
+		if c.PullFinished {
+			return nil, true, nil
+		}
+		if c.MaxLocalSequenceID == "" {
+			return nil, false, errors.New("x chat delta page without a cursor")
+		}
+		return &payload.XChatCursor{MaxLocalSequenceID: c.MaxLocalSequenceID}, false, nil
+	}
+	c := p.InboxCursor
+	if c.PullFinished || c.CursorID == "" {
+		return nil, true, nil
+	}
+	if c.GraphSnapshotID == "" {
+		return nil, false, errors.New("x chat inbox page without a snapshot id")
+	}
+	return &payload.XChatCursor{CursorId: c.CursorID, GraphSnapshotId: c.GraphSnapshotID}, false, nil
+}
+
+// xChatCall runs one library request with its own time budget (xChatPace.callTimeout), answered
+// by that deadline even if the library sleeps between retries past it (xBounded).
+func xChatCall[T any](ctx context.Context, f func(context.Context) (T, error)) (T, error) {
+	cctx, cancel := context.WithTimeout(ctx, xChatPace.callTimeout)
+	defer cancel()
+	return xBounded(cctx, f)
+}
+
+// xSeqLess compares two sequence ids (digits): by length, then text; "" is the smallest.
+func xSeqLess(a, b string) bool {
+	if len(a) != len(b) {
+		return len(a) < len(b)
+	}
+	return a < b
+}
+
+// ─── what X Chat tells us about a conversation ─────────────────────────────
+
+// onConvData: the library fetched a conversation's data, keys included, and stored the keys it
+// carried for us. In v0.2612.0 this is called from RefreshConversationKeys alone
+// (xchat_send.go:308-330: after the key events are worked through, on a goroutine of its own);
+// the token fetches (includeKeys=false) never call it. send relies on that: this look is what
+// says "X has no key for this chat" (x_chat_send.go route). Check it again at a library bump.
+func (x *xChat) onConvData(_ context.Context, conv string, item *response.XChatInboxItem) {
+	if item == nil || x.c.stopping.Load() {
+		return
+	}
+	if item.ConversationDetail.ConversationID == "" {
+		item.ConversationDetail.ConversationID = conv
+	}
+	x.learn(item)
+	thread := xThreadID(conv)
+	if !xValidThread(thread) || xThreadID(item.ConversationDetail.ConversationID) != thread {
+		return
+	}
+	x.mu.Lock()
+	x.looks[thread] = time.Now()
+	close(x.lookWake)
+	x.lookWake = make(chan struct{})
+	x.mu.Unlock()
+}
+
+// xChatItemFacts reads two things X says about a conversation in its inbox item or its
+// conversation data. keyed: X has a conversation key for it (it lists a key change, or one of its
+// events is a key change or a message sealed with a key version). trusted: false = still a
+// message request, nil = the item doesn't say; it is the IsTrusted of the latest event that
+// carries one (reference connector/chatsync.go xchatInboxItemTrust). An event that doesn't
+// decode says nothing.
+func xChatItemFacts(item *response.XChatInboxItem) (keyed bool, trusted *bool) {
+	defer func() { _ = recover() }() // X's bytes: a decoder that trips says nothing more
+	if item == nil {
+		return false, nil
+	}
+	keyed = len(item.LatestConversationKeyChangeEvents) > 0
+	seq := ""
+	read := func(enc string) {
+		evt, err := twittermeow.DecodeMessageEvent(enc)
+		if err != nil || evt == nil {
+			return
+		}
+		if d := evt.Detail; d != nil {
+			if d.ConversationKeyChangeEvent != nil {
+				keyed = true
+			}
+			if mce := d.MessageCreateEvent; mce != nil && ptr.Val(mce.ConversationKeyVersion) != "" {
+				keyed = true
+			}
+		}
+		if evt.IsTrusted == nil {
+			return
+		}
+		s := ptr.Val(evt.SequenceId)
+		if trusted != nil && seq != "" && (s == "" || xSeqLess(s, seq)) {
+			return // older than the one already read
+		}
+		v := *evt.IsTrusted
+		trusted, seq = &v, s
+	}
+	for _, list := range [][]string{item.LatestMessageEvents, item.EncodedMessageEvents, item.LatestConversationKeyChangeEvents} {
+		for _, enc := range list {
+			read(enc)
+		}
+	}
+	if item.LatestNotifiableMessageCreateEvent != "" {
+		read(item.LatestNotifiableMessageCreateEvent)
+	}
+	return keyed, trusted
+}
+
+// note keeps what X Chat said about a thread: keyed (never unset) and trust (true is never unset,
+// as the reference's applyXChatTrustToChatInfo: a chat accepted once stays accepted).
+func (x *xChat) note(thread string, keyed bool, trusted *bool) {
+	if !keyed && trusted == nil {
+		return
+	}
+	x.mu.Lock()
+	if keyed {
+		x.keyed[thread] = true
+	}
+	if trusted != nil && !x.trusted[thread] {
+		x.trusted[thread] = *trusted
+	}
+	x.mu.Unlock()
+}
+
+// isKeyed: X has a conversation key for this thread, as far as this process or the key store knows.
+func (x *xChat) isKeyed(thread string) bool {
+	x.mu.Lock()
+	k := x.keyed[thread]
+	x.mu.Unlock()
+	return k || x.c.store.hasConvKey(thread) || x.c.store.hasKeyNotForUs(thread)
+}
+
+// trust: what X Chat said about a thread's trust; said = false when it said nothing.
+func (x *xChat) trust(thread string) (trusted, said bool) {
+	x.mu.Lock()
+	trusted, said = x.trusted[thread]
+	x.mu.Unlock()
+	return trusted, said
+}
+
+// learn keeps a conversation's users, membership and name; sends new contacts and the group
+// name. false = we are not a member (or the id isn't one we understand): never fed.
+func (x *xChat) learn(item *response.XChatInboxItem) bool {
+	d := &item.ConversationDetail
+	thread := xThreadID(d.ConversationID)
+	if !xValidThread(thread) {
+		return false
+	}
+	self := x.c.accountID
+	users := map[string]*types.User{}
+	in, out := false, false
+	for _, list := range [][]response.XChatUserResult{d.ParticipantsResults, d.GroupMembersResults, d.GroupAdminsResults} {
+		for _, r := range list {
+			if r.Result != nil {
+				if u := twittermeow.ConvertXChatUserToUser(r.Result); u != nil && u.IDStr != "" {
+					users[u.IDStr] = u
+				}
+			}
+			if xChatResultID(r) == self {
+				in = true
+			}
+		}
+	}
+	for _, r := range d.GroupRemovedUsers {
+		if xChatResultID(r) == self {
+			out = true
+		}
+	}
+	member := false
+	if xIsGroup(thread) {
+		lists := len(d.ParticipantsResults) + len(d.GroupMembersResults) + len(d.GroupAdminsResults)
+		member = (in && !out) || (lists == 0 && !out && x.c.store.hasConvKey(thread))
+	} else {
+		member = xOtherParty(thread, self) != ""
+	}
+	x.markOwned(thread)
+	keyed, said := xChatItemFacts(item)
+	x.note(thread, keyed, said)
+	trusted, trustSaid := x.trust(thread)
+
+	var fresh []ContactInfo
+	x.c.mu.Lock()
+	if len(users) > 0 {
+		merged := make(map[string]*types.User, len(x.c.users)+len(users))
+		for k, v := range x.c.users {
+			merged[k] = v
+		}
+		for k, v := range users {
+			merged[k] = v
+		}
+		x.c.users = merged
+	}
+	if x.c.convs == nil {
+		x.c.convs = map[string]*xConvInfo{}
+	}
+	name := ""
+	if d.GroupMetadata != nil {
+		name = d.GroupMetadata.GroupName
+	}
+	// Copy on write: A's convCtx reads a conversation's fields after unlocking c.mu, so the
+	// struct it may hold is never changed; a changed copy replaces it. What legacy knows (its
+	// id form, trust, last activity, name) stays. A chat only X Chat knows is a message request
+	// when its events say so (xChatItemFacts), trusted otherwise.
+	info := xConvInfo{ID: d.ConversationID, Trusted: trusted || !trustSaid}
+	if old := x.c.convs[thread]; old != nil {
+		info = *old
+		if info.ID == "" {
+			info.ID = d.ConversationID
+		}
+	}
+	info.Member = member
+	x.c.convs[thread] = &info
+	if x.c.contactsSeen == nil {
+		x.c.contactsSeen = map[string]ContactInfo{}
+	}
+	for id, u := range users {
+		if id == self {
+			continue
+		}
+		ci, ok := xConvContact(id, u)
+		if !ok {
+			continue
+		}
+		if old, seen := x.c.contactsSeen[ci.Handle]; seen && old == ci {
+			continue
+		}
+		x.c.contactsSeen[ci.Handle] = ci
+		fresh = append(fresh, ci)
+	}
+	x.c.mu.Unlock()
+
+	for _, ci := range fresh {
+		if x.c.stopping.Load() {
+			break
+		}
+		x.c.emit(EvContact, ci)
+	}
+	if member && xIsGroup(thread) && name != "" && !x.c.stopping.Load() {
+		cx := x.convCtx(thread, false)
+		if st, ok := xConvGroupName(cx, &types.ConversationNameUpdate{ConversationID: d.ConversationID, ConversationName: name}); ok {
+			x.c.mu.Lock()
+			if old := x.c.convs[thread]; old != nil && old.Name != st.Name {
+				n := *old // copy on write (see above)
+				n.Name = st.Name
+				x.c.convs[thread] = &n
+			}
+			x.c.mu.Unlock()
+			x.c.emitGroupName(st)
+		}
+	}
+	return member
+}
+
+// xChatResultID is a user result's id.
+func xChatResultID(r response.XChatUserResult) string {
+	if r.RestID != "" {
+		return r.RestID
+	}
+	if r.Result != nil {
+		if u := twittermeow.ConvertXChatUserToUser(r.Result); u != nil {
+			return u.IDStr
+		}
+	}
+	return ""
+}
+
+// member: we are in this thread (1:1: one of its two ids; group: X Chat said so, or we hold
+// one of its keys).
+func (x *xChat) member(thread string) bool {
+	if !xValidThread(thread) {
+		return false
+	}
+	if !xIsGroup(thread) {
+		return xOtherParty(thread, x.c.accountID) != ""
+	}
+	x.c.mu.Lock()
+	info := x.c.convs[thread]
+	x.c.mu.Unlock()
+	if info != nil {
+		return info.Member
+	}
+	return x.c.store.hasConvKey(thread)
+}
+
+// convCtx: the conversion context for an X Chat thread.
+func (x *xChat) convCtx(thread string, history bool) xConvCtx {
+	cx := x.c.convCtx(thread, history)
+	cx.Encrypted = true
+	cx.DecryptName = x.decryptName
+	if trusted, said := x.trust(thread); said {
+		cx.Pending = !trusted // X Chat's own word on its chat, over legacy's flag
+	}
+	return cx
+}
+
+// decryptName opens an encrypted group title ("<key version>:<base64>" or just base64, sealed
+// with the conversation key) (reference connector/handletwit.go decryptGroupName).
+func (x *xChat) decryptName(convID, enc string) (string, bool) {
+	if enc == "" || !xConvEncryptedName(enc) {
+		return enc, enc != ""
+	}
+	ctx := context.Background()
+	var key *crypto.ConversationKey
+	var err error
+	body := enc
+	if kv, rest, ok := strings.Cut(enc, ":"); ok && kv != "" {
+		body = rest
+		key, err = x.c.store.GetConversationKey(ctx, convID, kv)
+	} else {
+		key, err = x.c.store.GetLatestConversationKey(ctx, convID)
+	}
+	if err != nil || key == nil {
+		return "", false
+	}
+	ct, err := base64.StdEncoding.DecodeString(body)
+	if err != nil {
+		if ct, err = base64.RawStdEncoding.DecodeString(body); err != nil {
+			return "", false
+		}
+	}
+	plain, err := crypto.SecretboxDecrypt(ct, key.Key)
+	if err != nil {
+		return "", false
+	}
+	return string(plain), true
+}
+
+// ─── live events ───────────────────────────────────────────────────────────
+
+// onEvent: one decrypted event from the processor (catch-up or live). false = not handled
+// (the processor keeps it for a retry and holds the checkpoint back).
+func (x *xChat) onEvent(_ context.Context, evt types.TwitterEvent) bool {
+	if x.c.stopping.Load() {
+		return false
+	}
+	if kc, ok := evt.(*types.XChatKeyChange); ok {
+		// The processor stored a conversation key: the chat is encrypted from here on.
+		if thread := xThreadID(kc.ConversationID); xValidThread(thread) {
+			x.note(thread, true, nil)
+		}
+		return true
+	}
+	id, conv := xChatEvtRef(evt)
+	if conv == "" {
+		return true // failures, typing, mute, pins...: nothing for the server
+	}
+	thread := xThreadID(conv)
+	if !xValidThread(thread) {
+		return true
+	}
+	x.markOwned(thread)
+	// Before the first catch-up is in, everything is history (no notification, no current
+	// group name); after it, the processor only hands over live events (the socket's, and the
+	// deltas of a reconnect).
+	history := !x.caughtUp.Load()
+	if m, ok := evt.(*types.Message); ok {
+		// A message sealed with a key version: X has a key for this chat. Its trust flag counts
+		// only live: an old message of the history says what was true then (the inbox item says
+		// what is true now, learn).
+		_, sealed := xConvUndecryptable(m)
+		trusted := m.Trusted
+		if history {
+			trusted = nil
+		}
+		x.note(thread, sealed || m.ConversationKeyVersion != "" || m.MessageData.ConversationKeyVersion != "", trusted)
+	}
+	if !x.member(thread) {
+		return true // never fed
+	}
+	if m, ok := evt.(*types.Message); ok {
+		if _, undecryptable := xConvUndecryptable(m); undecryptable {
+			// Its key was not sealed to our key version. Live: our keys no longer match the
+			// account (CONTRACT §3 xchat_passcode_needed; x_convert.go:336). An old one in the
+			// history (sealed before the keys we have) says nothing about now: skipped. Not shown.
+			if !history {
+				x.liveUndecryptable()
+			}
+			return true
+		}
+	}
+	if id != "" && !x.c.seen.add("xc:"+id) {
+		return true
+	}
+	cx := x.convCtx(thread, history)
+	for _, o := range xConvEvent(cx, evt) {
+		if x.c.stopping.Load() {
+			return true
+		}
+		if st, ok := o.Payload.(*ChatState); ok {
+			if !history {
+				x.c.emitGroupName(st)
+			}
+			continue
+		}
+		x.c.emitOut(o)
+	}
+	x.mark(thread, evt)
+	return true
+}
+
+// liveUndecryptable: a live message our keys could not open. The one place X Chat can raise the
+// passcode card, and only when the passcode would help (x.go keysMayBeStale).
+func (x *xChat) liveUndecryptable() {
+	x.c.keysMayBeStale()
+}
+
+// xChatEvtRef: an event's id and conversation, X Chat-only types included.
+func xChatEvtRef(evt types.TwitterEvent) (id, conv string) {
+	if u, ok := evt.(*types.XChatUnsupportedMessage); ok {
+		return u.SequenceID, u.ConversationID
+	}
+	if m, ok := evt.(*types.Message); ok && m.SequenceID != "" {
+		return m.SequenceID, m.ConversationID
+	}
+	return xEvtRef(evt)
+}
+
+// ─── gap repair ────────────────────────────────────────────────────────────
+
+// onGap: a live event's previous sequence id is one we never saw. prev is the event before cur
+// in the user's whole stream, of any chat, so nothing lies between prev and cur: what this chat
+// missed lies after have, the last of its events this process handled, and before cur. One page
+// of the chat's newest events fills it.
+func (x *xChat) onGap(ctx context.Context, conv, prev, cur string) error {
+	if prev == "" || x.c.stopping.Load() {
+		return nil
+	}
+	have := x.proc.ConversationSequenceID(conv)
+	if have != "" && !xSeqLess(have, prev) {
+		return nil
+	}
+	thread := xThreadID(conv)
+	if !xValidThread(thread) || !x.member(thread) {
+		return nil
+	}
+	x.mu.Lock()
+	if x.gapBusy[conv] {
+		x.mu.Unlock()
+		// Another repair of this chat is running: this gap stays open (the processor holds the
+		// checkpoint back) rather than being called caught up.
+		return errors.New("x chat gap repair already running")
+	}
+	x.gapBusy[conv] = true
+	x.mu.Unlock()
+	defer func() {
+		x.mu.Lock()
+		delete(x.gapBusy, conv)
+		x.mu.Unlock()
+	}()
+	pg, err := x.convPage(ctx, conv, "", xChatPace.gapEvents)
+	if err != nil {
+		return xQuiet{err} // the library logs it
+	}
+	// Newer than the last catch-up: live. Up to it: history (have is only this process's memory,
+	// so the server most likely has those already, and drops what it has).
+	live := have
+	if r, _ := x.reached.Load().(string); xSeqLess(live, r) {
+		live = r
+	}
+	if xSeqLess(have, live) {
+		old := live
+		if cur != "" && xSeqLess(cur, old) {
+			old = cur
+		}
+		x.emitPage(thread, pg.evs, have, old, true, true)
+	}
+	if cur == "" || xSeqLess(live, cur) {
+		x.emitPage(thread, pg.evs, live, cur, !x.caughtUp.Load(), true)
+	}
+	if have != "" && pg.more && (pg.minSeq == "" || xSeqLess(have, pg.minSeq)) {
+		// The page did not reach back to have: events are still missing. The error keeps the
+		// gap unresolved (xchat_processor.go:683-692), so the checkpoint is not saved past it
+		// and the next reconnect's catch-up pages it.
+		return errors.New("x chat gap longer than one page")
+	}
+	return nil
+}
+
+// ─── fetch_history ─────────────────────────────────────────────────────────
+
+// history is fetch_history for an X Chat thread: one page older than the cursor (or before_id
+// / before_ms), paced by the account's history gate (one at a time, 2-4 s apart, an hourly
+// page cap, the read budget), ended at once by ctx.
+func (x *xChat) history(ctx context.Context, p historyParams) (*HistoryResult, error) {
+	if x.keyless() {
+		return nil, &notSent{reason: "x_encrypted_needs_passcode", err: errors.New("encrypted conversation and no X Chat keys")}
+	}
+	if x.lib == nil || x.c.stopping.Load() {
+		return nil, &notSent{reason: "not_connected", err: errors.New("x connector stopped")}
+	}
+	thread := p.ThreadID
+	if !xValidThread(thread) {
+		return nil, errors.New("thread_id is not an X thread")
+	}
+	if !x.member(thread) {
+		return &HistoryResult{Count: 0, HasMore: false}, nil
+	}
+	before, err := xHistoryBound(p)
+	if err != nil {
+		return nil, err
+	}
+	count := p.Count
+	if count <= 0 {
+		count = xPace.historyCount
+	}
+	count = min(count, xPace.historyMax)
+
+	ctx, cancel := context.WithTimeout(ctx, xPace.historyBudget)
+	defer cancel()
+	if err := x.c.historyGate(ctx); err != nil {
+		return nil, err
+	}
+	conv := xchatConvID(thread)
+	pg, err := x.convPage(ctx, conv, before, count)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		kind, _, until := xClassify(err, time.Now())
+		if kind == xErrRateLimited {
+			// No account status: nothing on the X Chat side would clear it (no poll), and the
+			// socket is fine. The caller gets retry_after.
+			return nil, &limitError{kind: ErrProviderRateLimited, retryAfter: max(time.Until(until), time.Second)}
+		}
+		return nil, errors.New(xErrDetail(err))
+	}
+	x.markOwned(thread)
+	// Sent again when asked again (once false): the server's external_id drops repeats.
+	n := x.emitPage(thread, pg.evs, "", before, true, false)
+	res := &HistoryResult{Count: n, Cursor: pg.minSeq}
+	res.HasMore = pg.more && pg.minSeq != "" && (before == "" || xSeqLess(pg.minSeq, before))
+	if !res.HasMore {
+		res.Cursor = ""
+	}
+	return res, nil
+}
+
+// xChatPageEvt is one converted conversation-page event and its sequence id.
+type xChatPageEvt struct {
+	seq string
+	evt types.TwitterEvent
+}
+
+// xChatConvPage is one decrypted conversation page.
+type xChatConvPage struct {
+	evs    []xChatPageEvt // newest first, as X sends them
+	minSeq string         // the smallest sequence id on the page (the next page's cursor)
+	more   bool           // X has older events
+	closed int            // messages left out: no key for their version, even after one refresh
+}
+
+// convPage fetches one page of a conversation older than before ("" = newest) and decrypts it
+// with the keys we hold, storing the keys the page carries (reference connector/backfill.go
+// fetchXChatPage). A message whose key version we don't hold gets ONE key refresh for the
+// whole page (none while a failed or useless one is held, xChatPace.refreshFail), then a
+// second try; what still can't be opened is left out and counted. It never fails the page.
+func (x *xChat) convPage(ctx context.Context, conv, before string, count int) (*xChatConvPage, error) {
+	settings := payload.DefaultGetConversationPageQuerySettings()
+	if count > 0 && count < settings.ConversationEventLimit {
+		settings.ConversationEventLimit = count
+	}
+	minKV := xChatMaxKeyVersion
+	if k, err := x.c.store.GetLatestConversationKey(ctx, conv); err == nil && k != nil && k.KeyVersion != "" {
+		minKV = k.KeyVersion
+	}
+	if before == "" {
+		before = xChatNewestSeq
+	}
+	vars := payload.NewGetConversationPageQueryVariables(conv, before, minKV, settings)
+	page, err := xChatCall(ctx, func(ctx context.Context) (*response.XChatConversationPage, error) {
+		r, err := x.lib.GetConversationPage(x.c.libLog.WithContext(ctx), vars)
+		if err != nil {
+			return nil, err
+		}
+		if r == nil {
+			return nil, errors.New("x chat conversation answer empty")
+		}
+		if len(r.Errors) > 0 {
+			return nil, r.Errors[0]
+		}
+		return &r.Data.GetConversationPage, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, enc := range page.MissingConversationKeyChangeEvents {
+		evt, err := twittermeow.DecodeMessageEvent(enc)
+		if err != nil || !xChatSameConv(evt, conv) || evt.Detail == nil || evt.Detail.ConversationKeyChangeEvent == nil {
+			continue
+		}
+		x.storeKey(ctx, evt)
+	}
+	type slot struct {
+		seq   string
+		raw   *payload.MessageEvent
+		evt   types.TwitterEvent
+		noKey bool
+	}
+	var slots []slot
+	out := &xChatConvPage{more: page.HasMore}
+	missing := 0
+	for _, enc := range page.EncodedMessageEvents {
+		evt, err := twittermeow.DecodeMessageEvent(enc)
+		if err != nil || !xChatSameConv(evt, conv) {
+			continue
+		}
+		seq := ptr.Val(evt.SequenceId)
+		if seq != "" && (out.minSeq == "" || xSeqLess(seq, out.minSeq)) {
+			out.minSeq = seq
+		}
+		if evt.Detail == nil {
+			continue
+		}
+		if evt.Detail.ConversationKeyChangeEvent != nil {
+			x.storeKey(ctx, evt)
+			continue
+		}
+		m, noKey := x.decodeMessage(ctx, conv, evt)
+		if m == nil && !noKey {
+			continue
+		}
+		if noKey {
+			missing++
+		}
+		slots = append(slots, slot{seq: seq, raw: evt, evt: m, noKey: noKey})
+	}
+	if missing > 0 && x.lib.GetKeyManager() != nil && ctx.Err() == nil {
+		_, err := x.refreshKeys(ctx, conv)
+		if err != nil && !errors.Is(err, errXChatRefreshHeld) {
+			x.c.log.Info().Str("error", xErrDetail(err)).Msg("x chat key refresh for a page failed")
+		}
+		if err == nil {
+			for i := range slots {
+				if slots[i].noKey {
+					slots[i].evt, slots[i].noKey = x.decodeMessage(ctx, conv, slots[i].raw)
+				}
+			}
+		}
+	}
+	for _, sl := range slots {
+		if sl.noKey {
+			out.closed++
+			continue
+		}
+		if sl.evt != nil {
+			out.evs = append(out.evs, xChatPageEvt{seq: sl.seq, evt: sl.evt})
+		}
+	}
+	if out.closed > 0 {
+		if missing > 0 && out.closed == missing && x.lib.GetKeyManager() != nil {
+			x.holdRefresh(conv) // brought nothing: not asked again for a while
+		}
+		x.c.log.Info().Int("closed", out.closed).Msg("x chat page messages left out: no key for their version")
+	}
+	return out, nil
+}
+
+// xChatSameConv: the event belongs to conv (an event without one is given it).
+func xChatSameConv(evt *payload.MessageEvent, conv string) bool {
+	if evt == nil {
+		return false
+	}
+	c := ptr.Val(evt.ConversationId)
+	if c == "" {
+		evt.ConversationId = ptr.Ptr(conv)
+		return true
+	}
+	return xThreadID(c) == xThreadID(conv)
+}
+
+// decodeMessage decrypts one message-create event (reference backfill.go convertXChatEvent).
+// nil = nothing to show (metadata, empty, unsupported); noKey = we hold no key for its version
+// (never guessed).
+func (x *xChat) decodeMessage(ctx context.Context, conv string, evt *payload.MessageEvent) (_ types.TwitterEvent, noKey bool) {
+	mce := evt.Detail.MessageCreateEvent
+	if mce == nil || !crypto.SupportsContentsEncryption(mce) || len(mce.Contents) == 0 {
+		return nil, false
+	}
+	kv := ptr.Val(mce.ConversationKeyVersion)
+	var entry *payload.MessageEntryContents
+	var err error
+	if kv != "" {
+		x.note(xThreadID(conv), true, nil)
+		if mce.IsUserMetadata() {
+			return nil, false
+		}
+		key, kerr := x.c.store.GetConversationKey(ctx, conv, kv)
+		if kerr != nil || key == nil || len(key.Key) == 0 {
+			return nil, true
+		}
+		ck, kerr := crypto.MessageContentsKey(key.Key, evt, mce)
+		if kerr != nil {
+			return nil, false
+		}
+		entry, err = crypto.DecryptMessageEntryContentsBytes(mce.Contents, ck)
+	} else {
+		entry, err = crypto.ParseMessageEntryContentsBytes(mce.Contents)
+	}
+	if err != nil || entry == nil {
+		return nil, false
+	}
+	if n := twittermeow.ConvertXChatNoticeEntry(evt, entry, kv); n != nil {
+		return n, false
+	}
+	m := entry.Message
+	if m == nil || (m.MessageText == nil && len(m.Attachments) == 0 && !twittermeow.HasForwardedText(m.ForwardedMessage)) {
+		return nil, false
+	}
+	return twittermeow.ConvertXChatMessageContentsToMessage(evt, m, kv), false
+}
+
+// storeKey keeps a conversation key a page carried, unwrapped with our own key (reference
+// backfill.go storeConversationKeyFromChangeEvent). A key that isn't for us is marked so.
+func (x *xChat) storeKey(ctx context.Context, evt *payload.MessageEvent) {
+	ckce := evt.Detail.ConversationKeyChangeEvent
+	conv, kv := ptr.Val(evt.ConversationId), ptr.Val(ckce.ConversationKeyVersion)
+	if conv == "" || kv == "" {
+		return
+	}
+	x.note(xThreadID(conv), true, nil)
+	if k, err := x.c.store.GetConversationKey(ctx, conv, kv); err == nil && k != nil {
+		return // already held
+	}
+	own, err := x.c.store.GetOwnSigningKey(ctx)
+	if err != nil || own == nil || own.DecryptKeyB64 == "" {
+		return
+	}
+	self := x.c.accountID
+	var wrapped string
+	for _, pk := range ckce.ConversationParticipantKeys {
+		if pk != nil && ptr.Val(pk.UserId) == self {
+			wrapped = ptr.Val(pk.EncryptedConversationKey)
+			break
+		}
+	}
+	if wrapped == "" {
+		return
+	}
+	key, err := crypto.UnwrapConversationKey(wrapped, own.DecryptKeyB64)
+	if errors.Is(err, crypto.ErrKeyNotForUs) {
+		_ = x.c.store.PutConversationKeyNotForUs(ctx, conv, kv)
+		return
+	}
+	if err != nil {
+		return
+	}
+	created := methods.ParseMsecTimestamp(ptr.Val(evt.CreatedAtMsec))
+	if created.IsZero() {
+		created = time.Now()
+	}
+	_ = x.c.store.PutConversationKey(ctx, &crypto.ConversationKey{ConversationID: conv, KeyVersion: kv, Key: key, CreatedAt: created})
+}

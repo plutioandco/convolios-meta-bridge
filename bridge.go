@@ -4,84 +4,332 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
-	"strconv"
+	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
+	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
+	"go.mau.fi/util/exhttp"
+	"go.mau.fi/whatsmeow"
+
 	"github.com/rs/zerolog"
-	"go.mau.fi/mautrix-meta/pkg/messagix"
-	"go.mau.fi/mautrix-meta/pkg/messagix/cookies"
-	"go.mau.fi/mautrix-meta/pkg/messagix/methods"
-	"go.mau.fi/mautrix-meta/pkg/messagix/socket"
-	"go.mau.fi/mautrix-meta/pkg/messagix/table"
-	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
 
-// Bridge is the single per-process bridge state. One sidecar serves exactly
-// one Convolios account (Instagram or Messenger); see the Rust-side
-// BridgeManager which spawns one sidecar per on-device account.
-//
-// Login flow uses the cookie jar the parent lifts off its Tauri login
-// webview — we never see usernames or passwords. Meta's cookie-based auth
-// means no in-app 2FA: if the session needs a challenge/consent/checkpoint,
-// the parent points a webview at Meta's own site, the user resolves it
-// there, and fresh cookies come back the next time they click Connect.
+// Bridge is the per-process state. One sidecar serves exactly one Convolios
+// account (WhatsApp, Instagram or Messenger); the Rust BridgeManager spawns
+// one sidecar per on-device account. Channel-specific work lives behind the
+// Connector interface (whatsapp.go, instagram.go, messenger.go); everything
+// shared (RPC, events, safeguards) lives here.
 type Bridge struct {
-	mu           sync.Mutex
-	session      *session
-	notifier     func(method string, params any)
-	eventStopCh  chan struct{}
-	eventRunning atomic.Bool
-	logger       zerolog.Logger
+	mu        sync.Mutex
+	conn      Connector
+	notifier  func(method string, params any)
+	logger    zerolog.Logger
+	dataDir   string
+	started   bool
+	stop      chan struct{}
+	pendingWA *waLinkState // WhatsApp link in progress (before a Connector exists)
+	pendingX  *xConn       // X sign-in waiting for its X Chat passcode (not installed yet)
+	xPassMu   sync.Mutex   // one X passcode check at a time, whichever sign-in began it (XPasscode)
+	startedAt time.Time    // when events began; older messages are history
+	// proxy: this account's own fixed address (CHATBRIDGE_PROXY), for every connection the
+	// process makes. Pinned: never swapped, never bypassed (docs/ANTI_BAN.md, X1).
+	proxy string
 }
 
-// session captures the state of a logged-in Meta account.
-type session struct {
-	platform  types.Platform
-	channel   string
-	accountID string
-	username  string
-	client    *messagix.Client
-	cookies   *cookies.Cookies
-	// lastCookieSnapshot is compared against the live jar to detect rotation;
-	// we only emit cookies_updated when the map actually changes.
-	lastCookieSnapshot map[string]string
-	// initialTable holds the LSTable from LoadMessagesPage. Processed once
-	// in BeginEvents (after the Rust side has set user_id) to avoid
-	// emitting messages before the webhook has a valid user_id.
-	initialTable *table.LSTable
-	// knownContacts tracks Meta contact IDs (friends / people in the user's
-	// address book) across every LSTable we see. A message whose other-party
-	// handle matches an entry here is emitted with is_known_contact=true,
-	// which tells the webhook to auto-approve the person instead of
-	// parking them in the Gate.
-	knownContactsMu sync.Mutex
-	knownContacts   map[int64]struct{}
-	// threadFolders caches the latest FolderName Meta has reported for each
-	// thread (see pkg/messagix/table/enums.go FolderType / connector/events.go
-	// folder strings). Messenger / Instagram surface this as the inbox folder
-	// the thread lives in: "inbox" (normal), "pending"/"other"/"spam" (message
-	// requests, the platform's native Gate), and "hidden"/"blocked"
-	// (restricted / blocked). We mirror that into our 3-state Gate via
-	// platform_status on outgoing message payloads. Cached because LSTables
-	// can carry messages without the corresponding thread row, so the last
-	// thread row we saw is the source of truth.
-	threadFoldersMu sync.Mutex
-	threadFolders   map[int64]string
-	// backfillRunning prevents overlapping runFullInboxSync passes when
-	// Meta fires several Ready events in quick succession.
-	backfillRunning atomic.Bool
+// Connector is one logged-in account on one provider.
+type Connector interface {
+	Channel() string
+	AccountID() string
+	// Start connects the live sockets and runs the one-time backfill.
+	Start(ctx context.Context) error
+	Send(ctx context.Context, p sendParams) (*SendResult, error)
+	MarkRead(ctx context.Context, p markReadParams) error
+	React(ctx context.Context, p reactParams) error
+	Edit(ctx context.Context, p editParams) error
+	Unsend(ctx context.Context, p unsendParams) error
+	DownloadMedia(ctx context.Context, ref string) (*MediaBlob, error)
+	// SetViewing mirrors real foreground use: presence/typing only while the
+	// user has this chat open.
+	SetViewing(ctx context.Context, threadID string, viewing bool) error
+	// FetchHistory loads one page of older messages for one thread (the user
+	// scrolled to the top). The messages arrive as history events; the result
+	// says how many came and whether the provider has more before them.
+	FetchHistory(ctx context.Context, p historyParams) (*HistoryResult, error)
+	// Logout removes our device/session on the provider (disconnect in UI).
+	Logout(ctx context.Context) error
+	Stop()
 }
 
-func NewBridge() *Bridge {
-	// Log to stderr so the Rust parent picks up every messagix diagnostic
-	// in its own log files. ConsoleWriter would add ANSI colour codes that
-	// look ugly when tail'ed into plain log files, so plain JSON lines it is.
-	logger := zerolog.New(os.Stderr).With().Timestamp().Str("component", "meta-bridge").Logger()
-	return &Bridge{logger: logger}
+type SendResult struct {
+	ExternalID string    `json:"external_id"`
+	ThreadID   string    `json:"thread_id"`
+	SentAt     time.Time `json:"sent_at"`
+	// Attachment describes the file just sent, so the server can store it with the
+	// message (WhatsApp never echoes our own sends).
+	Attachment *Attachment `json:"attachment,omitempty"`
+}
+
+type MediaBlob struct {
+	Data []byte `json:"data"`
+	Mime string `json:"mime"`
+	Name string `json:"name,omitempty"`
+}
+
+// ─── Param types ───────────────────────────────────────────────────────────
+
+type loginParams struct {
+	Channel string            `json:"channel"`
+	Cookies map[string]string `json:"cookies"`
+	// UserAgent of the webview the cookies came from, persisted with them.
+	UserAgent string `json:"user_agent,omitempty"`
+	// Keys (X): the account's own X Chat key pair from the server, when it has one.
+	Keys *xKeys `json:"keys,omitempty"`
+	// State (X): {db?: store file name} so conversation keys survive a reconnect.
+	State map[string]any `json:"state,omitempty"`
+}
+
+type resumeParams struct {
+	Channel   string            `json:"channel"`
+	AccountID string            `json:"account_id"`
+	Cookies   map[string]string `json:"cookies"`
+	UserAgent string            `json:"user_agent,omitempty"`
+	// Keys (X): the account's own X Chat key pair; absent = keyless.
+	Keys *xKeys `json:"keys,omitempty"`
+	// LinkedAt is when the account was first connected (drives the new-chat
+	// quiet period and week-one budget across restarts).
+	LinkedAt time.Time `json:"linked_at,omitempty"`
+	// State is the connector's opaque saved state (seq ids, E2EE device id).
+	State map[string]any `json:"state,omitempty"`
+}
+
+type beginEventsParams struct {
+	AccountID string `json:"account_id"`
+	// Backfilled is true once the one-time history pass has completed for
+	// this account (persisted by the parent), so reconnects don't redo it.
+	Backfilled bool `json:"backfilled"`
+}
+
+type sendParams struct {
+	AccountID string `json:"account_id"`
+	ThreadID  string `json:"thread_id"`
+	Text      string `json:"text"`
+	ReplyToID string `json:"reply_to_id,omitempty"`
+	// ReplyText: the replied-to message's words; WhatsApp draws the quote on the other phone from them.
+	ReplyText string `json:"reply_text,omitempty"`
+	// Attachment (optional): raw bytes, base64 in JSON.
+	Attachment *MediaBlob `json:"attachment,omitempty"`
+	// Queued marks sends not typed by the user just now.
+	Queued bool `json:"queued,omitempty"`
+	// ClientID is our idempotency key; echoed back as external id where the
+	// provider allows choosing one.
+	ClientID string `json:"client_id,omitempty"`
+	// NewChat comes from the server, which knows the thread's history (this
+	// process only knows what it saw since it started). nil: decide locally.
+	NewChat *bool `json:"new_chat,omitempty"`
+	// MentionLabels: what each "@token" in Text reads as, from the server. A token that can't be
+	// mentioned goes out as "@" + its label instead of digits (mentions.go outgoingMentions).
+	MentionLabels map[string]string `json:"mention_labels,omitempty"`
+	// Mentions: who is mentioned where in Text on Instagram and Messenger, from the server (the text
+	// itself stays as typed). WhatsApp doesn't read them: its mentions are "@token" in the text.
+	Mentions []mentionRange `json:"mentions,omitempty"`
+}
+
+// newChat prefers the server's answer.
+func (p sendParams) newChat(local func(string) bool) bool {
+	if p.NewChat != nil {
+		return *p.NewChat
+	}
+	return local(p.ThreadID)
+}
+
+type markReadParams struct {
+	AccountID   string   `json:"account_id"`
+	ThreadID    string   `json:"thread_id"`
+	ExternalIDs []string `json:"external_ids,omitempty"`
+	UpTo        string   `json:"up_to,omitempty"` // RFC3339; mark everything up to here
+	lastMessage
+}
+
+// lastMessage names the chat's last message, for a change to the whole chat on WhatsApp (which
+// wants it named): its id and when it was sent, both empty when the chat has none.
+type lastMessage struct {
+	LastExternalID string `json:"last_external_id,omitempty"`
+	LastAtMs       int64  `json:"last_at_ms,omitempty"`
+}
+
+type markUnreadParams struct {
+	AccountID string `json:"account_id"`
+	ThreadID  string `json:"thread_id"`
+	lastMessage
+}
+
+// UnreadMarker is a connector that can show a chat as unread on the user's own app: WhatsApp (as
+// mautrix-whatsapp's HandleMarkedUnread does) and LinkedIn (linkedin.com's "Mark as unread").
+// Not Instagram or Messenger: the library has a task for read and none for unread.
+type UnreadMarker interface {
+	MarkUnread(ctx context.Context, p markUnreadParams) error
+}
+
+var errUnreadUnsupported = &providerRefusal{reason: "unread_unsupported", err: errors.New("this channel can't mark a chat unread on the phone")}
+
+type muteParams struct {
+	AccountID string `json:"account_id"`
+	ThreadID  string `json:"thread_id"`
+	Muted     bool   `json:"muted"`
+	EndMs     int64  `json:"end_ms,omitempty"` // ms; 0 with muted = forever
+}
+
+// Muter is a connector that can mute a chat on the user's own app: WhatsApp and Instagram (as
+// mautrix-whatsapp and mautrix-meta's igconnector do). Not Messenger: nothing in production sends
+// its MuteThreadTask (CHATS_PLAN §8).
+type Muter interface {
+	SetMute(ctx context.Context, p muteParams) error
+}
+
+var errMuteUnsupported = &providerRefusal{reason: "mute_unsupported", err: errors.New("this channel can't mute on the phone")}
+
+type reactParams struct {
+	AccountID  string `json:"account_id"`
+	ThreadID   string `json:"thread_id"`
+	ExternalID string `json:"external_id"`
+	Emoji      string `json:"emoji"` // "" removes
+}
+
+type editParams struct {
+	AccountID  string `json:"account_id"`
+	ThreadID   string `json:"thread_id"`
+	ExternalID string `json:"external_id"`
+	Text       string `json:"text"`
+	// MentionLabels: as on sendParams.
+	MentionLabels map[string]string `json:"mention_labels,omitempty"`
+	// Mentions (LinkedIn): the people tagged in the new text, by place, as on sendParams.
+	Mentions []mentionRange `json:"mentions,omitempty"`
+}
+
+type unsendParams struct {
+	AccountID  string `json:"account_id"`
+	ThreadID   string `json:"thread_id"`
+	ExternalID string `json:"external_id"`
+}
+
+type viewingParams struct {
+	AccountID string `json:"account_id"`
+	ThreadID  string `json:"thread_id"`
+	Viewing   bool   `json:"viewing"`
+}
+
+type historyParams struct {
+	AccountID    string `json:"account_id"`
+	ThreadID     string `json:"thread_id"`
+	BeforeID     string `json:"before_id,omitempty"`
+	BeforeUnixMs int64  `json:"before_ms,omitempty"`
+	Count        int    `json:"count,omitempty"`
+	// Cursor is the provider's page cursor from the previous page (Instagram),
+	// so the next page continues exactly where the last one ended.
+	Cursor string `json:"cursor,omitempty"`
+}
+
+// HistoryResult: Count messages emitted; HasMore false means the provider has
+// nothing older (the start of the conversation, or all it will share);
+// Requested means the answer comes later (WhatsApp asks the phone).
+type HistoryResult struct {
+	Count     int    `json:"count"`
+	HasMore   bool   `json:"has_more"`
+	Cursor    string `json:"cursor,omitempty"`
+	Requested bool   `json:"requested,omitempty"`
+}
+
+type mediaParams struct {
+	AccountID string `json:"account_id"`
+	MediaRef  string `json:"media_ref"`
+}
+
+// LoginResult is what `login` / `resume` / a finished WhatsApp link return.
+// Only `success` stores a new account; every other status means "reopen the
+// webview and let the user finish what the provider wants".
+type LoginResult struct {
+	Status      string            `json:"status"`
+	Channel     string            `json:"channel,omitempty"`
+	AccountID   string            `json:"account_id,omitempty"`
+	Username    string            `json:"username,omitempty"`
+	DisplayName string            `json:"display_name,omitempty"`
+	AvatarURL   string            `json:"avatar_url,omitempty"`
+	Phone       string            `json:"phone,omitempty"`
+	Cookies     map[string]string `json:"cookies,omitempty"`
+	State       map[string]any    `json:"state,omitempty"`
+	Detail      string            `json:"detail,omitempty"`
+}
+
+func NewBridge(dataDir string) *Bridge {
+	lvl := zerolog.InfoLevel
+	if os.Getenv("CHATBRIDGE_DEBUG") != "" {
+		lvl = zerolog.DebugLevel
+	}
+	logger := zerolog.New(os.Stderr).Level(lvl).With().Timestamp().Str("component", "chat-bridge").Logger()
+	b := &Bridge{logger: logger, dataDir: dataDir, proxy: os.Getenv("CHATBRIDGE_PROXY")}
+	if b.proxy != "" {
+		// A bad address must stop the process: connecting directly instead would move the account.
+		if err := useEgressProxy(b.proxy); err != nil {
+			fatal("CHATBRIDGE_PROXY: %v", err)
+		}
+	}
+	return b
+}
+
+// useEgressProxy routes the process's own HTTP (media, photos, version checks, anything on
+// the default client) through the account's address.
+func useEgressProxy(addr string) error {
+	u, err := url.Parse(addr)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5") {
+		return fmt.Errorf("not a proxy address")
+	}
+	if t, ok := http.DefaultTransport.(*http.Transport); ok {
+		t.Proxy = http.ProxyURL(u)
+	}
+	mt := http.DefaultTransport.(*http.Transport).Clone()
+	mt.Proxy = http.ProxyURL(u)
+	mediaHTTP.Transport = mt
+	return nil
+}
+
+// httpSettings: Meta web and socket traffic, through the account's address when it has one.
+func (b *Bridge) httpSettings() exhttp.ClientSettings {
+	s := exhttp.SensibleClientSettings
+	if b.proxy != "" {
+		ps, err := s.WithProxy(b.proxy)
+		if err != nil {
+			fatal("CHATBRIDGE_PROXY: %v", err)
+		}
+		s = ps
+	}
+	return s
+}
+
+// pinProxy keeps a Meta client on the account's address, including across reconnects
+// (the library asks for a "new" proxy then; it gets the same one).
+func (b *Bridge) pinProxy(h *httpclient.HTTPClient) {
+	if b.proxy == "" || h == nil {
+		return
+	}
+	if err := h.SetProxy(b.proxy); err != nil {
+		fatal("CHATBRIDGE_PROXY: %v", err)
+	}
+	h.GetNewProxy = func(string) (string, error) { return b.proxy, nil }
+}
+
+// pinWAProxy puts a whatsmeow client (WhatsApp, Messenger's encrypted channel) on the address.
+func (b *Bridge) pinWAProxy(cli *whatsmeow.Client) {
+	if b.proxy == "" || cli == nil {
+		return
+	}
+	if err := cli.SetProxyAddress(b.proxy); err != nil {
+		fatal("CHATBRIDGE_PROXY: %v", err)
+	}
 }
 
 func (b *Bridge) SetNotifier(fn func(method string, params any)) {
@@ -99,926 +347,551 @@ func (b *Bridge) notify(method string, params any) {
 	}
 }
 
-// ─── Param / result types ────────────────────────────────────────────────
-
-type loginParams struct {
-	Channel string            `json:"channel"`
-	Cookies map[string]string `json:"cookies"`
-}
-
-type resumeParams struct {
-	Channel   string            `json:"channel"`
-	AccountID string            `json:"account_id"`
-	Cookies   map[string]string `json:"cookies"`
-}
-
-type beginEventsParams struct {
-	AccountID string `json:"account_id"`
-}
-
-type sendParams struct {
-	AccountID string `json:"account_id"`
-	ThreadID  string `json:"thread_id"`
-	Text      string `json:"text"`
-}
-
-// LoginResult is the shape the Rust parent expects back from the `login`
-// RPC. Only `success` stores a new account — every other status is a
-// "go reopen the webview and let the user finish what Meta wants" signal.
-type LoginResult struct {
-	Status      string            `json:"status"`
-	Channel     string            `json:"channel,omitempty"`
-	AccountID   string            `json:"account_id,omitempty"`
-	Username    string            `json:"username,omitempty"`
-	DisplayName string            `json:"display_name,omitempty"`
-	AvatarURL   string            `json:"avatar_url,omitempty"`
-	Cookies     map[string]string `json:"cookies,omitempty"`
-}
-
-// ─── Login flow ───────────────────────────────────────────────────────────
-
-func (b *Bridge) Login(ctx context.Context, p loginParams) (any, *rpcErr) {
-	platform := platformFromChannel(p.Channel)
-	if platform == types.Unset {
-		return nil, invalidParams(errors.New("channel must be 'instagram' or 'messenger'"))
-	}
-	if len(p.Cookies) == 0 {
-		return nil, invalidParams(errors.New("cookies required"))
-	}
-
-	b.logger.Info().
-		Str("channel", p.Channel).
-		Int("cookie_count", len(p.Cookies)).
-		Func(func(e *zerolog.Event) {
-			for k, v := range p.Cookies {
-				if len(v) > 12 {
-					e.Str("cookie_"+k, v[:6]+"…"+v[len(v)-6:])
-				} else {
-					e.Str("cookie_"+k, v)
-				}
-			}
-		}).
-		Msg("login: received cookies")
-
-	jar, err := buildCookieJar(platform, p.Cookies)
-	if err != nil {
-		b.logger.Warn().Err(err).Msg("login: buildCookieJar failed")
-		return nil, invalidParams(err)
-	}
-
-	b.logger.Info().
-		Int64("fbid", jar.GetUserID()).
-		Bool("is_logged_in", jar.IsLoggedIn()).
-		Msg("login: cookie jar built")
-
-	client, userInfo, initialTable, err := b.loadClient(ctx, platform, jar)
-	if err != nil {
-		b.logger.Warn().Err(err).Msg("login: loadClient failed")
-		if status, handled := classifyUserFacingError(err); handled {
-			return LoginResult{Status: status, Channel: p.Channel}, nil
-		}
-		return nil, internalError(err)
-	}
-
-	accountID := strconv.FormatInt(userInfo.GetFBID(), 10)
-	if accountID == "0" {
-		return LoginResult{Status: "token_invalidated", Channel: p.Channel}, nil
-	}
-
-	sess := &session{
-		platform:           platform,
-		channel:            p.Channel,
-		accountID:          accountID,
-		username:           userInfo.GetUsername(),
-		client:             client,
-		cookies:            jar,
-		lastCookieSnapshot: cookieMapOut(jar),
-		initialTable:       initialTable,
-		knownContacts:      make(map[int64]struct{}),
-		threadFolders:      make(map[int64]string),
-	}
-	b.install(sess)
-
-	return LoginResult{
-		Status:      "success",
-		Channel:     p.Channel,
-		AccountID:   accountID,
-		Username:    userInfo.GetUsername(),
-		DisplayName: userInfo.GetName(),
-		AvatarURL:   userInfo.GetAvatarURL(),
-		Cookies:     cookieMapOut(jar),
-	}, nil
-}
-
-// Resume rebuilds the messagix client from the cookie jar persisted in
-// Keychain. Same shape as Login but we skip emitting identity info back
-// (Rust already has it from the original login).
-func (b *Bridge) Resume(ctx context.Context, p resumeParams) (any, *rpcErr) {
-	platform := platformFromChannel(p.Channel)
-	if platform == types.Unset {
-		return nil, invalidParams(errors.New("channel must be 'instagram' or 'messenger'"))
-	}
-	if p.AccountID == "" {
-		return nil, invalidParams(errors.New("account_id required"))
-	}
-	if len(p.Cookies) == 0 {
-		return nil, invalidParams(errors.New("cookies required"))
-	}
-
-	jar, err := buildCookieJar(platform, p.Cookies)
-	if err != nil {
-		return nil, invalidParams(err)
-	}
-
-	client, userInfo, initialTable, err := b.loadClient(ctx, platform, jar)
-	if err != nil {
-		if status, handled := classifyUserFacingError(err); handled {
-			return LoginResult{Status: status, Channel: p.Channel}, nil
-		}
-		return nil, internalError(err)
-	}
-
-	gotAccountID := strconv.FormatInt(userInfo.GetFBID(), 10)
-	if gotAccountID != p.AccountID {
-		return LoginResult{Status: "token_invalidated", Channel: p.Channel}, nil
-	}
-
-	sess := &session{
-		platform:           platform,
-		channel:            p.Channel,
-		accountID:          p.AccountID,
-		username:           userInfo.GetUsername(),
-		client:             client,
-		cookies:            jar,
-		lastCookieSnapshot: cookieMapOut(jar),
-		initialTable:       initialTable,
-		knownContacts:      make(map[int64]struct{}),
-		threadFolders:      make(map[int64]string),
-	}
-	b.install(sess)
-
-	return map[string]any{"status": "resumed"}, nil
-}
-
-// loadClient constructs a messagix.Client and walks the login validation
-// path (LoadMessagesPage). Both Login and Resume use this — the only
-// difference is how the caller reacts to the classified error.
-func (b *Bridge) loadClient(
-	ctx context.Context,
-	platform types.Platform,
-	jar *cookies.Cookies,
-) (*messagix.Client, types.UserInfo, *table.LSTable, error) {
-	client := messagix.NewClient(jar, b.logger, &messagix.Config{
-		MayConnectToDGW: platform == types.Instagram,
-	})
-
-	userInfo, initialTable, err := client.LoadMessagesPage(ctx)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	return client, userInfo, initialTable, nil
-}
-
-// ─── Session management ───────────────────────────────────────────────────
-
-func (b *Bridge) install(s *session) {
-	b.mu.Lock()
-	old := b.session
-	b.session = s
-	b.mu.Unlock()
-	if old != nil && old.client != nil && old.client != s.client {
-		old.client.Disconnect()
-	}
-}
-
-// ─── Event pump ───────────────────────────────────────────────────────────
-
-func (b *Bridge) BeginEvents(ctx context.Context, p beginEventsParams) (any, *rpcErr) {
-	b.mu.Lock()
-	if b.session == nil || b.session.accountID != p.AccountID {
+// emit sends one normalized event for the current account.
+// emit sends one normalized event for the current account. A message sent
+// well before this session started is history (backfill, socket catch-up,
+// offline replay): stored, but never notified or auto-read.
+func (b *Bridge) emit(channel, accountID, typ string, payload any) {
+	if m, ok := payload.(Message); ok && !m.History {
+		b.mu.Lock()
+		started := b.startedAt
 		b.mu.Unlock()
-		return nil, internalError(errors.New("account not logged in"))
+		if started.IsZero() || m.SentAt.Before(started.Add(-10*time.Minute)) {
+			m.History = true
+			payload = m
+		}
 	}
-	if b.eventRunning.Load() {
-		b.mu.Unlock()
-		return map[string]any{"status": "already_running"}, nil
-	}
-	sess := b.session
-	stopCh := make(chan struct{})
-	b.eventStopCh = stopCh
-	b.mu.Unlock()
-
-	b.eventRunning.Store(true)
-
-	b.logger.Info().
-		Str("account_id", sess.accountID).
-		Bool("has_initial_table", sess.initialTable != nil).
-		Msg("BeginEvents: starting")
-
 	b.notify("event", map[string]any{
-		"type":       "account_status",
-		"account_id": sess.accountID,
-		"channel":    sess.channel,
-		"payload":    map[string]any{"status": "connected"},
-	})
-
-	if sess.initialTable != nil {
-		b.processLSTable(sess, sess.initialTable)
-		sess.initialTable = nil
-	}
-
-	// Thread backfill is kicked off from the Event_Ready handler, where we
-	// know the MQTT socket is connected. Starting it here would race
-	// Connect() and return "not connected" from messagix.
-
-	go b.runEventLoop(sess, stopCh)
-	return map[string]any{"status": "started"}, nil
-}
-
-// runFullInboxSync paginates every Meta inbox slice we know about. Primary
-// DMs live in SyncGroup 1; secondary surfaces (message requests, filtered
-// threads, etc.) use SyncGroup 95 — same KeyStore machinery as
-// mautrix-meta's SyncManager. Both paths must run or the phone shows
-// threads Convolios never receives.
-func (b *Bridge) runFullInboxSync(sess *session, stopCh <-chan struct{}) {
-	b.runThreadBackfillForGroup(sess, stopCh, 1)
-
-	// SyncGroup 95 is the secondary Messenger inbox (requests, filtered, …).
-	// Instagram does not use this slice — skip the wait entirely.
-	if !sess.platform.IsMessenger() {
-		return
-	}
-
-	// KeyStore for 95 is populated asynchronously via MQTT after Connect.
-	// Poll until Meta sets HasMoreBefore or we time out (no secondary pages).
-	if b.waitSyncGroupReady(sess, stopCh, 95, 18, 200*time.Millisecond) {
-		b.runThreadBackfillForGroup(sess, stopCh, 95)
-	}
-}
-
-// waitSyncGroupReady blocks until keyStore[sg].HasMoreBefore becomes true,
-// stopCh fires, or maxAttempts intervals elapse.
-func (b *Bridge) waitSyncGroupReady(sess *session, stopCh <-chan struct{}, syncGroup int64, maxAttempts int, interval time.Duration) bool {
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		select {
-		case <-stopCh:
-			return false
-		default:
-		}
-		ks := sess.client.GetSyncGroupKeyStore(syncGroup)
-		if ks != nil && ks.HasMoreBefore {
-			b.logger.Info().
-				Str("account_id", sess.accountID).
-				Int64("sync_group", syncGroup).
-				Int("attempt", attempt+1).
-				Msg("sync group ready for thread backfill")
-			return true
-		}
-		select {
-		case <-stopCh:
-			return false
-		case <-time.After(interval):
-		}
-	}
-	b.logger.Debug().
-		Str("account_id", sess.accountID).
-		Int64("sync_group", syncGroup).
-		Msg("sync group never advertised more pages — skipping backfill for this group")
-	return false
-}
-
-// runThreadBackfillForGroup paginates one sync group's thread list until
-// Meta reports no further pages. Each LSTable is fed through processLSTable.
-//
-// Bail-out mirrors mautrix-meta: HasMoreBefore=false, an empty table, or
-// a MinThreadKey that did not change since the previous batch. Batch cap
-// is a safety net for pathological accounts.
-func (b *Bridge) runThreadBackfillForGroup(sess *session, stopCh <-chan struct{}, syncGroup int64) {
-	const (
-		maxBatches = 100
-		batchDelay = 250 * time.Millisecond
-	)
-
-	ctx := context.Background()
-	var prevMinThreadKey int64
-
-	for batch := 0; batch < maxBatches; batch++ {
-		select {
-		case <-stopCh:
-			return
-		default:
-		}
-
-		keyStore, tbl, err := sess.client.FetchMoreThreads(ctx, syncGroup)
-		if err != nil {
-			b.logger.Warn().Err(err).
-				Str("account_id", sess.accountID).
-				Int64("sync_group", syncGroup).
-				Int("batch", batch).
-				Msg("thread backfill: FetchMoreThreads failed")
-			return
-		}
-		if tbl == nil {
-			b.logger.Info().
-				Str("account_id", sess.accountID).
-				Int64("sync_group", syncGroup).
-				Int("batches_processed", batch).
-				Msg("thread backfill complete (no more threads)")
-			return
-		}
-
-		b.processLSTable(sess, tbl)
-
-		if keyStore == nil || !keyStore.HasMoreBefore {
-			b.logger.Info().
-				Str("account_id", sess.accountID).
-				Int64("sync_group", syncGroup).
-				Int("batches_processed", batch+1).
-				Msg("thread backfill complete (has_more_before=false)")
-			return
-		}
-		if keyStore.MinThreadKey == prevMinThreadKey {
-			b.logger.Info().
-				Str("account_id", sess.accountID).
-				Int64("sync_group", syncGroup).
-				Int("batches_processed", batch+1).
-				Msg("thread backfill complete (cursor did not advance)")
-			return
-		}
-		prevMinThreadKey = keyStore.MinThreadKey
-
-		select {
-		case <-stopCh:
-			return
-		case <-time.After(batchDelay):
-		}
-	}
-
-	b.logger.Info().
-		Str("account_id", sess.accountID).
-		Int64("sync_group", syncGroup).
-		Int("batches_processed", maxBatches).
-		Msg("thread backfill: hit batch cap")
-}
-
-func (b *Bridge) runEventLoop(sess *session, stopCh <-chan struct{}) {
-	defer b.eventRunning.Store(false)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sess.client.SetEventHandler(func(evtCtx context.Context, rawEvt any) {
-		if evtCtx.Err() != nil {
-			return
-		}
-		b.handleMessagixEvent(sess, rawEvt)
-	})
-
-	if err := sess.client.Connect(ctx); err != nil {
-		b.logger.Err(err).Str("account_id", sess.accountID).Msg("Connect failed")
-		b.notify("event", map[string]any{
-			"type":       "account_status",
-			"account_id": sess.accountID,
-			"channel":    sess.channel,
-			"payload":    map[string]any{"status": "error", "error": err.Error()},
-		})
-		return
-	}
-
-	b.logger.Info().Str("account_id", sess.accountID).Msg("event loop running")
-
-	<-stopCh
-	sess.client.Disconnect()
-	b.logger.Info().Str("account_id", sess.accountID).Msg("event loop stopped")
-}
-
-func (b *Bridge) handleMessagixEvent(sess *session, rawEvt any) {
-	switch evt := rawEvt.(type) {
-	case *messagix.Event_PublishResponse:
-		if evt.Table == nil {
-			return
-		}
-		b.processLSTable(sess, evt.Table)
-
-	case *messagix.Event_Ready:
-		b.logger.Info().Str("account_id", sess.accountID).Msg("MQTT ready")
-		// Paginate every inbox sync group (1 + 95). Each reconnect gets a
-		// fresh pass so threads that landed while offline are not skipped.
-		if sess.backfillRunning.CompareAndSwap(false, true) {
-			stopCh := b.currentStopCh()
-			go func() {
-				defer sess.backfillRunning.Store(false)
-				b.runFullInboxSync(sess, stopCh)
-			}()
-		}
-
-	case *messagix.Event_Reconnected:
-		b.logger.Info().Str("account_id", sess.accountID).Msg("MQTT reconnected")
-		b.notify("event", map[string]any{
-			"type":       "account_status",
-			"account_id": sess.accountID,
-			"channel":    sess.channel,
-			"payload":    map[string]any{"status": "connected"},
-		})
-
-	case *messagix.Event_SocketError:
-		b.logger.Warn().Err(evt.Err).Int("attempts", evt.ConnectionAttempts).
-			Str("account_id", sess.accountID).Msg("socket error (will reconnect)")
-
-	case *messagix.Event_PermanentError:
-		b.logger.Error().Err(evt.Err).Str("account_id", sess.accountID).Msg("permanent error")
-		b.notify("event", map[string]any{
-			"type":       "account_status",
-			"account_id": sess.accountID,
-			"channel":    sess.channel,
-			"payload":    map[string]any{"status": "error", "error": evt.Err.Error()},
-		})
-
-	default:
-		// DGW events etc — log but don't emit for now
-		b.logger.Debug().Str("account_id", sess.accountID).
-			Str("type", fmt.Sprintf("%T", rawEvt)).Msg("unhandled event type")
-	}
-}
-
-// currentStopCh returns the active session's stop channel under the bridge
-// lock. Consumed by goroutines that need to abort when the session is
-// torn down (shutdown, reinstall, disconnect).
-func (b *Bridge) currentStopCh() <-chan struct{} {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.eventStopCh
-}
-
-func (b *Bridge) maybeSendCookieUpdate(sess *session) {
-	current := cookieMapOut(sess.cookies)
-	if maps.Equal(current, sess.lastCookieSnapshot) {
-		return
-	}
-	sess.lastCookieSnapshot = current
-	b.notify("event", map[string]any{
-		"type":       "cookies_updated",
-		"account_id": sess.accountID,
-		"channel":    sess.channel,
-		"payload":    map[string]any{"cookies": current},
-	})
-}
-
-func (b *Bridge) processLSTable(sess *session, tbl *table.LSTable) {
-	selfID := sess.cookies.GetUserID()
-
-	b.maybeSendCookieUpdate(sess)
-	b.recordKnownContacts(sess, tbl)
-	b.recordThreadFolders(sess, tbl)
-
-	upsertGroups, insertMsgs := tbl.WrapMessages()
-
-	totalMsgs := len(insertMsgs)
-	for _, g := range upsertGroups {
-		totalMsgs += len(g.Messages)
-	}
-
-	b.logger.Info().
-		Int("upsert_groups", len(upsertGroups)).
-		Int("upsert_msgs", totalMsgs-len(insertMsgs)).
-		Int("insert_msgs", len(insertMsgs)).
-		Int("total_msgs", totalMsgs).
-		Int("threads", len(tbl.LSDeleteThenInsertThread)).
-		Int("contacts", len(tbl.LSDeleteThenInsertContact)).
-		Int64("self_id", selfID).
-		Msg("processLSTable")
-
-	emitted := 0
-	for _, upsertGroup := range upsertGroups {
-		for _, msg := range upsertGroup.Messages {
-			b.emitMessage(sess, msg, selfID, tbl)
-			emitted++
-			if emitted%5 == 0 {
-				time.Sleep(200 * time.Millisecond)
-			}
-		}
-	}
-	for _, msg := range insertMsgs {
-		b.emitMessage(sess, msg, selfID, tbl)
-		emitted++
-		if emitted%5 == 0 {
-			time.Sleep(200 * time.Millisecond)
-		}
-	}
-
-	for _, typing := range tbl.LSUpdateTypingIndicator {
-		b.notify("event", map[string]any{
-			"type":       "typing",
-			"account_id": sess.accountID,
-			"channel":    sess.channel,
-			"payload": map[string]any{
-				"thread_id": strconv.FormatInt(typing.ThreadKey, 10),
-				"sender_id": strconv.FormatInt(typing.SenderId, 10),
-				"is_typing": typing.IsTyping,
-			},
-		})
-	}
-}
-
-func (b *Bridge) emitMessage(sess *session, msg *table.WrappedMessage, selfID int64, tbl *table.LSTable) {
-	if msg.LSInsertMessage == nil {
-		return
-	}
-
-	direction := "inbound"
-	if msg.SenderId == selfID {
-		direction = "outbound"
-	}
-
-	threadID := strconv.FormatInt(msg.ThreadKey, 10)
-
-	isGroup := false
-	for _, thread := range tbl.LSDeleteThenInsertThread {
-		if thread.ThreadKey == msg.ThreadKey {
-			isGroup = !thread.ThreadType.IsOneToOne()
-			break
-		}
-	}
-
-	otherParty := resolveOtherParty(msg.SenderId, selfID, msg.ThreadKey, isGroup, tbl)
-
-	// Known = person appears in the user's Meta contact list. 1:1 DMs with a
-	// known contact bypass the Gate (they're already someone the user talks
-	// with). Group threads stay neutral — group-level approval is a
-	// separate UX decision.
-	isKnownContact := false
-	if !isGroup {
-		if id, ok := otherParty["handle"].(string); ok {
-			if n, err := strconv.ParseInt(id, 10, 64); err == nil {
-				isKnownContact = b.isKnownContact(sess, n)
-			}
-		}
-	}
-
-	payload := map[string]any{
-		"external_id":      msg.MessageId,
-		"thread_id":        threadID,
-		"direction":        direction,
-		"body_text":        msg.Text,
-		"sent_at":          time.UnixMilli(msg.TimestampMs).UTC().Format(time.RFC3339),
-		"is_group":         isGroup,
-		"other_party":      otherParty,
-		"provider_id":      msg.MessageId,
-		"is_known_contact": isKnownContact,
-	}
-
-	// Mirror Meta's native folder into our 3-state Gate when present. Empty
-	// string = no signal, let the webhook fall back to its default.
-	if status := platformStatusFromFolder(b.threadFolder(sess, msg.ThreadKey)); status != "" {
-		payload["platform_status"] = status
-	}
-
-	if msg.ReplySourceId != "" && msg.ReplyMessageText != "" {
-		payload["quoted"] = map[string]any{
-			"text": msg.ReplyMessageText,
-		}
-	}
-
-	b.notify("event", map[string]any{
-		"type":       "message_received",
-		"account_id": sess.accountID,
-		"channel":    sess.channel,
+		"type":       typ,
+		"account_id": accountID,
+		"channel":    channel,
 		"payload":    payload,
 	})
 }
 
-// recordKnownContacts merges every contact ID Meta tells us about into the
-// session's known-contact set. LSDeleteThenInsertContact is the user's Meta
-// contact / friends list (our gold signal). LSVerifyContactRowExists
-// contains contacts referenced by threads — still a strong signal since
-// it only shows up for people the user already has a thread with.
-func (b *Bridge) recordKnownContacts(sess *session, tbl *table.LSTable) {
-	if len(tbl.LSDeleteThenInsertContact) == 0 && len(tbl.LSVerifyContactRowExists) == 0 {
-		return
-	}
-	sess.knownContactsMu.Lock()
-	defer sess.knownContactsMu.Unlock()
-	for _, c := range tbl.LSDeleteThenInsertContact {
-		if c.Id != 0 {
-			sess.knownContacts[c.Id] = struct{}{}
+func (b *Bridge) emitStatus(channel, accountID string, st AccountStatus) {
+	// A security check, logout or restriction stops all outbound until the
+	// user reconnects (or the restriction ends): no retries into a wall.
+	if st.State == StateNeedsUser || st.State == StateRestricted {
+		b.mu.Lock()
+		c := b.conn
+		b.mu.Unlock()
+		if g, ok := c.(interface{ guards() *Safeguards }); ok {
+			switch {
+			case st.Until != nil:
+				g.guards().Restrict(*st.Until)
+			case st.State == StateNeedsUser:
+				// This session is over: the parent stops it and asks the person to reconnect.
+				g.guards().Hold(time.Minute)
+			default:
+				// Restricted, with no end named: a send is looked at again each hour.
+				g.guards().Hold(time.Hour)
+			}
 		}
 	}
-	for _, c := range tbl.LSVerifyContactRowExists {
-		if c.ContactId != 0 {
-			sess.knownContacts[c.ContactId] = struct{}{}
-		}
+	b.emit(channel, accountID, EvAccountStatus, st)
+}
+
+func (b *Bridge) install(c Connector) {
+	b.mu.Lock()
+	old := b.conn
+	b.conn = c
+	b.started = false
+	b.mu.Unlock()
+	if old != nil && old != c {
+		old.Stop()
 	}
 }
 
-func (b *Bridge) isKnownContact(sess *session, id int64) bool {
-	sess.knownContactsMu.Lock()
-	defer sess.knownContactsMu.Unlock()
-	_, ok := sess.knownContacts[id]
-	return ok
+func (b *Bridge) current(accountID string) (Connector, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.conn == nil || (accountID != "" && b.conn.AccountID() != accountID) {
+		return nil, errors.New("account not logged in")
+	}
+	return b.conn, nil
 }
 
-// recordThreadFolders caches the FolderName Meta sends with each thread row
-// so emitMessage can look up the folder for a given ThreadKey even when the
-// LSTable carrying the new message doesn't repeat the thread row. We treat
-// any thread-bearing row Meta sends as a refresh — last write wins, matching
-// Meta's own LSDeleteThenInsert / LSUpdateOrInsert semantics.
-func (b *Bridge) recordThreadFolders(sess *session, tbl *table.LSTable) {
-	if len(tbl.LSDeleteThenInsertThread) == 0 && len(tbl.LSUpdateOrInsertThread) == 0 && len(tbl.LSVerifyThreadExists) == 0 {
-		return
-	}
-	sess.threadFoldersMu.Lock()
-	defer sess.threadFoldersMu.Unlock()
-	for _, t := range tbl.LSDeleteThenInsertThread {
-		if t.ThreadKey != 0 && t.FolderName != "" {
-			sess.threadFolders[t.ThreadKey] = t.FolderName
-		}
-	}
-	for _, t := range tbl.LSUpdateOrInsertThread {
-		if t.ThreadKey != 0 && t.FolderName != "" {
-			sess.threadFolders[t.ThreadKey] = t.FolderName
-		}
-	}
-	for _, t := range tbl.LSVerifyThreadExists {
-		if t.ThreadKey != 0 && t.FolderName != "" {
-			sess.threadFolders[t.ThreadKey] = t.FolderName
-		}
-	}
-}
+// ─── RPC entry points ──────────────────────────────────────────────────────
 
-func (b *Bridge) threadFolder(sess *session, threadKey int64) string {
-	sess.threadFoldersMu.Lock()
-	defer sess.threadFoldersMu.Unlock()
-	return sess.threadFolders[threadKey]
-}
-
-// platformStatusFromFolder maps Meta's folder name (see
-// pkg/connector/events.go folder* constants) to our 3-state Gate.
-//   - inbox / archived / "" → "" (no override; webhook applies its default)
-//   - pending / other / spam → "pending" (Meta's native message-request bucket)
-//   - hidden / blocked / restricted / disabled → "blocked"
-//
-// We intentionally treat "spam" as pending (not blocked) — Meta reserves the
-// blocked/hidden/restricted folders for explicit user action, while "spam" is
-// an automated classification that belongs in Gate so the user can review.
-func platformStatusFromFolder(folder string) string {
-	switch folder {
-	case "pending", "other", "spam":
-		return "pending"
-	case "hidden", "blocked", "restricted", "disabled":
-		return "blocked"
+func (b *Bridge) Login(ctx context.Context, p loginParams) (any, *rpcErr) {
+	switch p.Channel {
+	case "instagram":
+		return b.loginInstagram(ctx, p)
+	case "messenger":
+		return b.loginMessenger(ctx, p)
+	case "linkedin":
+		return b.loginLinkedIn(ctx, p)
+	case "x":
+		return b.loginX(ctx, p)
 	default:
-		return ""
+		return nil, invalidParams(errors.New("login is for instagram, messenger, linkedin or x; WhatsApp uses wa_link"))
 	}
 }
 
-func resolveOtherParty(senderID, selfID, threadKey int64, isGroup bool, tbl *table.LSTable) map[string]any {
-	if !isGroup && senderID == selfID {
-		return map[string]any{
-			"handle": strconv.FormatInt(threadKey, 10),
-			"name":   contactName(threadKey, tbl),
+func (b *Bridge) Resume(ctx context.Context, p resumeParams) (any, *rpcErr) {
+	if p.AccountID == "" {
+		return nil, invalidParams(errors.New("account_id required"))
+	}
+	var res any
+	var rerr *rpcErr
+	switch p.Channel {
+	case "instagram":
+		res, rerr = b.resumeInstagram(ctx, p)
+	case "messenger":
+		res, rerr = b.resumeMessenger(ctx, p)
+	case "whatsapp":
+		res, rerr = b.resumeWhatsApp(ctx, p)
+	case "linkedin":
+		res, rerr = b.resumeLinkedIn(ctx, p)
+	case "x":
+		res, rerr = b.resumeX(ctx, p)
+	default:
+		return nil, invalidParams(errors.New("unknown channel " + p.Channel))
+	}
+	// Pauses, locks and the phone clock survive restarts: restore what the parent kept,
+	// and hand it every change (sync_progress state, saved in the account's cursor).
+	if c, err := b.current(p.AccountID); rerr == nil && err == nil {
+		if g, ok := c.(interface{ Guards() *Safeguards }); ok {
+			sg, _ := p.State["sg"].(map[string]any)
+			g.Guards().Restore(sg)
+			ch, acct := p.Channel, p.AccountID
+			g.Guards().SetPersist(func(m map[string]any) {
+				b.emit(ch, acct, EvSyncProgress, map[string]any{"state": map[string]any{"sg": m}})
+			})
+		}
+		if ph, ok := c.(interface{ RestorePhoneSeen(int64) }); ok {
+			if f, ok := p.State["phone_last_seen"].(float64); ok {
+				ph.RestorePhoneSeen(int64(f))
+			}
 		}
 	}
-
-	if senderID != selfID {
-		return map[string]any{
-			"handle": strconv.FormatInt(senderID, 10),
-			"name":   contactName(senderID, tbl),
-		}
-	}
-
-	return map[string]any{
-		"handle": strconv.FormatInt(threadKey, 10),
-		"name":   contactName(threadKey, tbl),
-	}
+	return res, rerr
 }
 
-func contactName(id int64, tbl *table.LSTable) string {
-	for _, c := range tbl.LSDeleteThenInsertContact {
-		if c.Id == id {
-			return c.Name
-		}
+func (b *Bridge) BeginEvents(ctx context.Context, p beginEventsParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
 	}
-	for _, c := range tbl.LSVerifyContactRowExists {
-		if c.ContactId == id {
-			return c.Name
-		}
+	b.mu.Lock()
+	if b.started {
+		b.mu.Unlock()
+		return map[string]any{"status": "already_running"}, nil
 	}
-	for _, t := range tbl.LSDeleteThenInsertThread {
-		if t.ThreadKey == id && t.ThreadName != "" {
-			return t.ThreadName
-		}
+	b.started = true
+	b.startedAt = time.Now()
+	b.mu.Unlock()
+	if bf, ok := c.(interface{ SetBackfilled(bool) }); ok {
+		bf.SetBackfilled(p.Backfilled)
 	}
-	return ""
+	if err := c.Start(context.Background()); err != nil {
+		b.mu.Lock()
+		b.started = false
+		b.mu.Unlock()
+		return nil, internalError(err)
+	}
+	return map[string]any{"status": "started"}, nil
 }
-
-// ─── Outbound messages ────────────────────────────────────────────────────
 
 func (b *Bridge) SendMessage(ctx context.Context, p sendParams) (any, *rpcErr) {
-	b.mu.Lock()
-	sess := b.session
-	b.mu.Unlock()
-	if sess == nil || sess.accountID != p.AccountID {
-		return nil, internalError(errors.New("account not logged in"))
-	}
-	if p.ThreadID == "" || p.Text == "" {
-		return nil, invalidParams(errors.New("thread_id and text required"))
-	}
-	if sess.client == nil {
-		return nil, internalError(errors.New("messagix client not ready"))
-	}
-	threadKey, err := strconv.ParseInt(p.ThreadID, 10, 64)
+	c, err := b.current(p.AccountID)
 	if err != nil {
-		return nil, invalidParams(fmt.Errorf("invalid thread_id %q: %w", p.ThreadID, err))
+		// Nothing reached the provider: a definite, retryable "not sent".
+		return nil, sendError(&notSent{reason: "not_connected", err: err})
 	}
-
-	// Mirror mautrix-meta's send path (pkg/msgconv/from-matrix.go + the retry
-	// loop in pkg/connector/handlematrix.go). `otid` is the client-generated
-	// offline threading id Meta echoes back so we can correlate the optimistic
-	// send with the server-assigned message id.
-	otid := methods.GenerateEpochID()
-	task := &socket.SendMessageTask{
-		ThreadId:         threadKey,
-		Otid:             otid,
-		Source:           table.MESSENGER_INBOX_IN_THREAD,
-		InitiatingSource: table.FACEBOOK_INBOX,
-		SendType:         table.TEXT,
-		SyncGroup:        1,
-		Text:             p.Text,
+	if p.ThreadID == "" || (p.Text == "" && p.Attachment == nil) {
+		return nil, invalidParams(errors.New("thread_id and text or attachment required"))
 	}
-
-	otidStr := strconv.FormatInt(otid, 10)
-	var resp *table.LSTable
-	for retries := 0; retries < 5; retries++ {
-		if waitErr := sess.client.WaitUntilCanSendMessages(ctx, 15*time.Second); waitErr != nil {
-			err = waitErr
-			b.logger.Warn().Err(waitErr).Msg("waiting to send messages timed out, retrying")
-		} else {
-			resp, err = sess.client.ExecuteTasks(ctx, task)
-			if err == nil {
-				break
-			}
-			b.logger.Warn().Err(err).Msg("send_message task failed, retrying")
-		}
-		if ctx.Err() != nil {
-			return nil, internalError(ctx.Err())
-		}
-	}
+	res, err := c.Send(ctx, p)
 	if err != nil {
-		return nil, internalError(fmt.Errorf("send_message: %w", err))
+		return nil, sendError(err)
 	}
-
-	// Correlate the optimistic send with the server message id. A missing id
-	// alongside a failure marker means Meta rejected the send.
-	var messageID string
-	if resp != nil {
-		for _, replace := range resp.LSReplaceOptimsiticMessage {
-			if replace.OfflineThreadingId == otidStr {
-				messageID = replace.MessageId
-				break
-			}
-		}
-		if messageID == "" {
-			for _, failed := range resp.LSMarkOptimisticMessageFailed {
-				return nil, internalError(fmt.Errorf("send rejected: %s", failed.Message))
-			}
-			for _, failed := range resp.LSHandleFailedTask {
-				return nil, internalError(fmt.Errorf("send rejected: %s", failed.Message))
-			}
-		}
-	}
-	if messageID == "" {
-		return nil, internalError(errors.New("send response missing message id"))
-	}
-
-	// `external_id` matches what send_via_bridge (Rust) reads back, and lines
-	// up with the inbound `message_received` echo so the webhook dedupes on
-	// (user_id, external_id).
-	return map[string]any{
-		"external_id": messageID,
-		"thread_id":   p.ThreadID,
-	}, nil
+	return res, nil
 }
 
-// ─── Shutdown ─────────────────────────────────────────────────────────────
+// sendError turns safeguard refusals into structured RPC errors the parent
+// can queue on (code -32010, data.retry_after_ms) instead of failing.
+func sendError(err error) *rpcErr {
+	if wait, ok := RetryAfter(err); ok {
+		return &rpcErr{Code: -32010, Message: err.Error(), Data: map[string]any{
+			"reason":         errors.Unwrap(err).Error(),
+			"retry_after_ms": wait.Milliseconds(),
+		}}
+	}
+	var pe *providerRefusal
+	if errors.As(err, &pe) {
+		return &rpcErr{Code: -32011, Message: err.Error(), Data: map[string]any{
+			"reason": pe.reason, "retryable": false,
+		}}
+	}
+	var ns *notSent
+	if errors.As(err, &ns) {
+		return &rpcErr{Code: -32012, Message: err.Error(), Data: map[string]any{
+			"reason": ns.reason, "retryable": true,
+		}}
+	}
+	// Anything else may have reached the provider: the parent records it unknown.
+	return internalError(err)
+}
+
+// providerRefusal is a send the provider refused for policy reasons
+// (WhatsApp 463/475, Meta "can't message this person"). Never retried.
+type providerRefusal struct {
+	reason string
+	err    error
+}
+
+func (e *providerRefusal) Error() string { return e.reason + ": " + e.err.Error() }
+func (e *providerRefusal) Unwrap() error { return e.err }
+
+// notSent is a send that provably never left this process (offline socket, failed upload,
+// a pre-send lookup that failed). Safe to retry by hand; reason is a code the app explains.
+type notSent struct {
+	reason string
+	err    error
+}
+
+func (e *notSent) Error() string { return e.reason + ": " + e.err.Error() }
+func (e *notSent) Unwrap() error { return e.err }
+
+func (b *Bridge) call(accountID string, fn func(Connector) error) (any, *rpcErr) {
+	c, err := b.current(accountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	if err := fn(c); err != nil {
+		return nil, sendError(err)
+	}
+	return map[string]any{"ok": true}, nil
+}
+
+// ExitIP reports the address this process's traffic actually leaves from (through the
+// account's proxy when it has one), so the parent can log it and see any change.
+func (b *Bridge) ExitIP(ctx context.Context) map[string]any {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://www.cloudflare.com/cdn-cgi/trace", nil)
+	if err != nil {
+		return map[string]any{"ip": ""}
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return map[string]any{"ip": "", "error": err.Error()}
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	for _, line := range strings.Split(string(body), "\n") {
+		if ip, ok := strings.CutPrefix(line, "ip="); ok {
+			return map[string]any{"ip": strings.TrimSpace(ip)}
+		}
+	}
+	return map[string]any{"ip": ""}
+}
+
+// Receipts, reactions, edits and unsends go through the account's safeguards too
+// (every provider call is limited, not just sends). A limit answers -32010 with
+// a retry time, and the parent keeps the intent for later.
+func (b *Bridge) guarded(accountID string, check func(*Safeguards) error, fn func(Connector) error) (any, *rpcErr) {
+	if c, err := b.current(accountID); err == nil {
+		if g, ok := c.(interface{ Guards() *Safeguards }); ok {
+			if err := check(g.Guards()); err != nil {
+				return nil, sendError(err)
+			}
+		}
+	}
+	return b.call(accountID, fn)
+}
+
+func readCheck(s *Safeguards) error {
+	if ok, wait := s.CheckRead(); !ok {
+		return &limitError{ErrRateLimited, wait}
+	}
+	return nil
+}
+
+func actionCheck(s *Safeguards) error { return s.CheckAction() }
+
+func (b *Bridge) MarkRead(ctx context.Context, p markReadParams) (any, *rpcErr) {
+	return b.guarded(p.AccountID, readCheck, func(c Connector) error { return c.MarkRead(ctx, p) })
+}
+
+func (b *Bridge) React(ctx context.Context, p reactParams) (any, *rpcErr) {
+	return b.guarded(p.AccountID, actionCheck, func(c Connector) error { return c.React(ctx, p) })
+}
+
+// SetMute counts as an action (same pauses and budget as reactions and edits), and the connector
+// takes it from the budget itself, once it knows the write can go out. A WhatsApp mute waiting for
+// the account's settings is asked again on every pass (bridge.ts applyMutes): counted here, each
+// ask used an action up, and a long wait held the account's reactions and edits back.
+func (b *Bridge) SetMute(ctx context.Context, p muteParams) (any, *rpcErr) {
+	return b.call(p.AccountID, func(c Connector) error {
+		m, ok := c.(Muter)
+		if !ok {
+			return errMuteUnsupported
+		}
+		return m.SetMute(ctx, p)
+	})
+}
+
+// MarkUnread counts as an action too, in the connector as a mute does.
+func (b *Bridge) MarkUnread(ctx context.Context, p markUnreadParams) (any, *rpcErr) {
+	return b.call(p.AccountID, func(c Connector) error {
+		m, ok := c.(UnreadMarker)
+		if !ok {
+			return errUnreadUnsupported
+		}
+		return m.MarkUnread(ctx, p)
+	})
+}
+
+func (b *Bridge) Edit(ctx context.Context, p editParams) (any, *rpcErr) {
+	return b.guarded(p.AccountID, actionCheck, func(c Connector) error { return c.Edit(ctx, p) })
+}
+
+func (b *Bridge) Unsend(ctx context.Context, p unsendParams) (any, *rpcErr) {
+	return b.guarded(p.AccountID, actionCheck, func(c Connector) error { return c.Unsend(ctx, p) })
+}
+
+func (b *Bridge) SetViewing(ctx context.Context, p viewingParams) (any, *rpcErr) {
+	return b.call(p.AccountID, func(c Connector) error { return c.SetViewing(ctx, p.ThreadID, p.Viewing) })
+}
+
+func (b *Bridge) FetchHistory(ctx context.Context, p historyParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	res, err := c.FetchHistory(ctx, p)
+	if err != nil {
+		return nil, sendError(err)
+	}
+	return res, nil
+}
+
+func (b *Bridge) DownloadMedia(ctx context.Context, p mediaParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	blob, err := c.DownloadMedia(ctx, p.MediaRef)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	return blob, nil
+}
+
+type avatarParams struct {
+	AccountID string `json:"account_id"`
+	Handle    string `json:"handle"`
+	URL       string `json:"url,omitempty"` // a picture link kept from an earlier session (LinkedIn)
+}
+
+type groupInfoParams struct {
+	AccountID string `json:"account_id"`
+	ThreadID  string `json:"thread_id"`
+}
+
+// GroupInfo returns a group's name from the provider, or left:true when the
+// account is no longer in it; {none:true} where the channel can't say.
+func (b *Bridge) GroupInfo(ctx context.Context, p groupInfoParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	g, ok := c.(interface {
+		GroupInfo(context.Context, string) (string, bool, error)
+	})
+	if !ok {
+		return map[string]any{"none": true}, nil
+	}
+	name, left, err := g.GroupInfo(ctx, p.ThreadID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	return map[string]any{"name": name, "left": left}, nil
+}
+
+type resolveHandlesParams struct {
+	AccountID string   `json:"account_id"`
+	Tokens    []string `json:"tokens"`
+}
+
+// ResolveHandles says who "@tokens" in stored text are (WhatsApp: LID or phone digits), from local
+// data only. Unknown tokens are left out; channels without such tokens answer an empty list.
+func (b *Bridge) ResolveHandles(ctx context.Context, p resolveHandlesParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	r, ok := c.(interface {
+		ResolveHandles(context.Context, []string) []Mention
+	})
+	if !ok {
+		return Handles{Handles: []Mention{}}, nil
+	}
+	return Handles{Handles: r.ResolveHandles(ctx, p.Tokens)}, nil
+}
+
+// GroupMembers lists a group's members as Mentions, for the "@" picker (WhatsApp, Instagram and
+// Messenger groups): {members, left}, left:true when the account is no longer in the group.
+// {none:true} where the channel has no such list, or the chat isn't a group (a nil answer).
+func (b *Bridge) GroupMembers(ctx context.Context, p groupInfoParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	g, ok := c.(interface {
+		GroupMembers(context.Context, string) (*GroupMembers, error)
+	})
+	if !ok {
+		return map[string]any{"none": true}, nil
+	}
+	res, err := g.GroupMembers(ctx, p.ThreadID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	if res == nil {
+		return map[string]any{"none": true}, nil
+	}
+	return res, nil
+}
+
+type listChatsParams struct {
+	AccountID string `json:"account_id"`
+	Cursor    string `json:"cursor,omitempty"`
+}
+
+// ListChats returns one page of the chat list (Instagram INBOX), or {none:true}
+// where the channel can't page it across restarts (Messenger's list is in-process).
+func (b *Bridge) ListChats(ctx context.Context, p listChatsParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	l, ok := c.(interface {
+		ListChats(context.Context, string) (*ChatPage, error)
+	})
+	if !ok {
+		return map[string]any{"none": true}, nil
+	}
+	page, err := l.ListChats(ctx, p.Cursor)
+	if err != nil {
+		return nil, sendError(err)
+	}
+	return page, nil
+}
+
+// FetchLatest brings in a chat's newest page with its details, or {none:true}.
+func (b *Bridge) FetchLatest(ctx context.Context, p historyParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	l, ok := c.(interface {
+		FetchLatest(context.Context, string) (*HistoryResult, error)
+	})
+	if !ok {
+		return map[string]any{"none": true}, nil
+	}
+	res, err := l.FetchLatest(ctx, p.ThreadID)
+	if err != nil {
+		return nil, sendError(err)
+	}
+	return res, nil
+}
+
+// Avatar returns a person's profile picture from the provider, or {none:true}.
+func (b *Bridge) Avatar(ctx context.Context, p avatarParams) (any, *rpcErr) {
+	c, err := b.current(p.AccountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	var blob *MediaBlob
+	if a, ok := c.(interface {
+		AvatarFrom(context.Context, string, string) (*MediaBlob, error)
+	}); ok {
+		blob, err = a.AvatarFrom(ctx, p.Handle, p.URL)
+	} else if a, ok := c.(interface {
+		Avatar(context.Context, string) (*MediaBlob, error)
+	}); ok {
+		blob, err = a.Avatar(ctx, p.Handle)
+	} else {
+		return map[string]any{"none": true}, nil
+	}
+	if err != nil {
+		return nil, internalError(err)
+	}
+	if blob == nil {
+		return map[string]any{"none": true}, nil
+	}
+	return blob, nil
+}
+
+// ExportStore returns a consistent copy of the account's session store (WhatsApp
+// keys, the encrypted Messenger device) for the server to seal; {none:true} when
+// the channel keeps no store (Instagram: cookies only).
+func (b *Bridge) ExportStore(ctx context.Context, accountID string) (any, *rpcErr) {
+	c, err := b.current(accountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	e, ok := c.(interface {
+		ExportStore(context.Context) ([]byte, string, error)
+	})
+	if !ok {
+		return map[string]any{"none": true}, nil
+	}
+	data, name, err := e.ExportStore(ctx)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	if data == nil {
+		return map[string]any{"none": true}, nil
+	}
+	return map[string]any{"name": name, "data": data}, nil
+}
+
+func (b *Bridge) Logout(ctx context.Context, accountID string) (any, *rpcErr) {
+	c, err := b.current(accountID)
+	if err != nil {
+		return nil, internalError(err)
+	}
+	lerr := c.Logout(ctx)
+	b.install(nil)
+	if lerr != nil {
+		return nil, internalError(lerr)
+	}
+	return map[string]any{"ok": true}, nil
+}
 
 func (b *Bridge) Shutdown() {
 	b.mu.Lock()
-	stopCh := b.eventStopCh
-	b.eventStopCh = nil
-	sess := b.session
-	b.session = nil
+	c := b.conn
+	b.conn = nil
+	link := b.pendingWA
+	b.pendingWA = nil
+	px := b.pendingX
+	b.pendingX = nil
 	b.mu.Unlock()
-
-	if stopCh != nil {
-		close(stopCh)
-	}
-	// If the event loop was never started (no stopCh), disconnect directly.
-	if stopCh == nil && sess != nil && sess.client != nil {
-		sess.client.Disconnect()
-	}
-}
-
-// ─── Helpers ──────────────────────────────────────────────────────────────
-
-func platformFromChannel(channel string) types.Platform {
-	switch channel {
-	case "instagram":
-		return types.Instagram
-	case "messenger":
-		return types.Messenger
-	default:
-		return types.Unset
-	}
-}
-
-// buildCookieJar constructs the messagix-shaped cookie jar and validates
-// that every required cookie for the platform is present. Callers pass
-// the raw `{name: value}` map coming off the parent's login webview.
-func buildCookieJar(platform types.Platform, raw map[string]string) (*cookies.Cookies, error) {
-	jar := &cookies.Cookies{Platform: platform}
-	typed := make(map[cookies.MetaCookieName]string, len(raw))
-	for k, v := range raw {
-		typed[cookies.MetaCookieName(k)] = v
-	}
-	jar.UpdateValues(typed)
-
-	if missing := jar.GetMissingCookieNames(); len(missing) > 0 {
-		names := make([]string, 0, len(missing))
-		for _, n := range missing {
-			names = append(names, string(n))
-		}
-		return nil, fmt.Errorf("missing required cookies: %v", names)
-	}
-	return jar, nil
-}
-
-// cookieMapOut reflects messagix's current cookie state back to the Rust
-// parent. messagix may have rotated xs / sessionid during LoadMessagesPage,
-// so this is the canonical jar to persist — NOT the one the webview lifted.
-func cookieMapOut(jar *cookies.Cookies) map[string]string {
-	all := jar.GetAll()
-	out := make(map[string]string, len(all))
-	for k, v := range all {
-		out[string(k)] = v
-	}
-	return out
-}
-
-// classifyUserFacingError decides whether an error from LoadMessagesPage
-// represents a situation the user can recover from (by reopening the
-// login webview and resolving it on Meta's site) versus an actual bug
-// the parent should report as an RPC error.
-func classifyUserFacingError(err error) (string, bool) {
-	switch {
-	case errors.Is(err, messagix.ErrChallengeRequired):
-		return "challenge_required", true
-	case errors.Is(err, messagix.ErrConsentRequired):
-		return "consent_required", true
-	case errors.Is(err, messagix.ErrCheckpointRequired):
-		return "checkpoint_required", true
-	case errors.Is(err, messagix.ErrTokenInvalidated):
-		return "token_invalidated", true
-	case errors.Is(err, messagix.ErrAccountSuspended):
-		return "token_invalidated", true
-	}
-
-	msg := err.Error()
-	for _, needle := range []string{
-		"password",
-		"credentials",
-		"login",
-		"bad username",
-		"unauthorized",
-		"USER_ID",
-	} {
-		if containsFold(msg, needle) {
-			return "token_invalidated", true
+	// An X Chat passcode check in flight is let finish: cut off between its second and third
+	// phase it burns a guess even when the pin was right.
+	for _, x := range []*xConn{px, asXConn(c)} {
+		if x != nil {
+			x.stopping.Store(true)
+			x.waitIdle(xShutdownWait)
+			x.Stop()
 		}
 	}
-
-	return "", false
+	if c != nil {
+		c.Stop()
+	}
+	if link != nil {
+		link.cancel()
+	}
 }
 
-func containsFold(s, substr string) bool {
-	ls, lsub := len(s), len(substr)
-	for i := 0; i <= ls-lsub; i++ {
-		match := true
-		for j := 0; j < lsub; j++ {
-			a, b := s[i+j], substr[j]
-			if a >= 'A' && a <= 'Z' {
-				a += 'a' - 'A'
-			}
-			if b >= 'A' && b <= 'Z' {
-				b += 'a' - 'A'
-			}
-			if a != b {
-				match = false
-				break
-			}
-		}
-		if match {
-			return true
-		}
-	}
-	return false
+func asXConn(c Connector) *xConn {
+	x, _ := c.(*xConn)
+	return x
 }

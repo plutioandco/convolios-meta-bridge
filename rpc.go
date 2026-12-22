@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"os"
 	"sync"
 )
 
@@ -36,6 +37,7 @@ type rpcNotification struct {
 type rpcErr struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	Data    any    `json:"data,omitempty"`
 }
 
 // writerWithLock bundles an io.Writer with a mutex. Multiple goroutines
@@ -93,8 +95,10 @@ func (s *Server) Serve(ctx context.Context, conn net.Conn) {
 		// Notifications (no id) — only `shutdown` today.
 		if req.ID == nil {
 			if req.Method == "shutdown" {
+				// Stop the connectors (session stores are written synchronously),
+				// then exit: one process serves one account.
 				s.bridge.Shutdown()
-				return
+				os.Exit(0)
 			}
 			logf("unhandled notification: %s", req.Method)
 			continue
@@ -118,36 +122,75 @@ func (s *Server) Serve(ctx context.Context, conn net.Conn) {
 }
 
 func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, *rpcErr) {
+	b := s.bridge
 	switch method {
 	case "login":
-		var p loginParams
-		if err := unmarshal(raw, &p); err != nil {
-			return nil, invalidParams(err)
-		}
-		return s.bridge.Login(ctx, p)
+		return call(raw, func(p loginParams) (any, *rpcErr) { return b.Login(ctx, p) })
 	case "resume":
-		var p resumeParams
-		if err := unmarshal(raw, &p); err != nil {
-			return nil, invalidParams(err)
-		}
-		return s.bridge.Resume(ctx, p)
+		return call(raw, func(p resumeParams) (any, *rpcErr) { return b.Resume(ctx, p) })
+	case "x_passcode":
+		return call(raw, func(p xPasscodeParams) (any, *rpcErr) { return b.XPasscode(ctx, p) })
+	case "wa_link":
+		return call(raw, func(p waLinkParams) (any, *rpcErr) { return b.WALink(ctx, p) })
+	case "wa_cancel_link":
+		return b.WACancelLink()
 	case "begin_events":
-		var p beginEventsParams
-		if err := unmarshal(raw, &p); err != nil {
-			return nil, invalidParams(err)
-		}
-		return s.bridge.BeginEvents(ctx, p)
+		return call(raw, func(p beginEventsParams) (any, *rpcErr) { return b.BeginEvents(ctx, p) })
 	case "send_message":
-		var p sendParams
-		if err := unmarshal(raw, &p); err != nil {
-			return nil, invalidParams(err)
-		}
-		return s.bridge.SendMessage(ctx, p)
+		return call(raw, func(p sendParams) (any, *rpcErr) { return b.SendMessage(ctx, p) })
+	case "mark_read":
+		return call(raw, func(p markReadParams) (any, *rpcErr) { return b.MarkRead(ctx, p) })
+	case "mark_unread":
+		return call(raw, func(p markUnreadParams) (any, *rpcErr) { return b.MarkUnread(ctx, p) })
+	case "react":
+		return call(raw, func(p reactParams) (any, *rpcErr) { return b.React(ctx, p) })
+	case "edit":
+		return call(raw, func(p editParams) (any, *rpcErr) { return b.Edit(ctx, p) })
+	case "set_mute":
+		return call(raw, func(p muteParams) (any, *rpcErr) { return b.SetMute(ctx, p) })
+	case "unsend":
+		return call(raw, func(p unsendParams) (any, *rpcErr) { return b.Unsend(ctx, p) })
+	case "set_viewing":
+		return call(raw, func(p viewingParams) (any, *rpcErr) { return b.SetViewing(ctx, p) })
+	case "fetch_history":
+		return call(raw, func(p historyParams) (any, *rpcErr) { return b.FetchHistory(ctx, p) })
+	case "list_chats":
+		return call(raw, func(p listChatsParams) (any, *rpcErr) { return b.ListChats(ctx, p) })
+	case "fetch_latest":
+		return call(raw, func(p historyParams) (any, *rpcErr) { return b.FetchLatest(ctx, p) })
+	case "download_media":
+		return call(raw, func(p mediaParams) (any, *rpcErr) { return b.DownloadMedia(ctx, p) })
+	case "avatar":
+		return call(raw, func(p avatarParams) (any, *rpcErr) { return b.Avatar(ctx, p) })
+	case "group_info":
+		return call(raw, func(p groupInfoParams) (any, *rpcErr) { return b.GroupInfo(ctx, p) })
+	case "resolve_handles":
+		return call(raw, func(p resolveHandlesParams) (any, *rpcErr) { return b.ResolveHandles(ctx, p) })
+	case "group_members":
+		return call(raw, func(p groupInfoParams) (any, *rpcErr) { return b.GroupMembers(ctx, p) })
+	case "export_store":
+		return call(raw, func(p beginEventsParams) (any, *rpcErr) { return b.ExportStore(ctx, p.AccountID) })
+	case "logout":
+		return call(raw, func(p beginEventsParams) (any, *rpcErr) { return b.Logout(ctx, p.AccountID) })
+	case "li_invite":
+		return call(raw, func(p liInviteParams) (any, *rpcErr) { return b.LinkedInInvite(ctx, p) })
+	case "li_outreach_state":
+		return call(raw, func(p beginEventsParams) (any, *rpcErr) { return b.LinkedInOutreachState(ctx, p) })
+	case "exit_ip":
+		return b.ExitIP(ctx), nil
 	case "health":
 		return map[string]any{"ok": true}, nil
 	default:
 		return nil, &rpcErr{Code: -32601, Message: "method not found: " + method}
 	}
+}
+
+func call[T any](raw json.RawMessage, fn func(T) (any, *rpcErr)) (any, *rpcErr) {
+	var p T
+	if err := unmarshal(raw, &p); err != nil {
+		return nil, invalidParams(err)
+	}
+	return fn(p)
 }
 
 func unmarshal[T any](raw json.RawMessage, dest *T) error {

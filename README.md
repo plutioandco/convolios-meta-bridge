@@ -1,17 +1,16 @@
-# meta-bridge
+# meta-bridge (chat-bridge)
 
-The on-device Meta (Instagram + Facebook Messenger) bridge sidecar for
-Convolios.
+The chat bridge for WhatsApp (whatsmeow), Instagram and Messenger (mautrix-meta's messagix), and X
+(mautrix-twitter's twittermeow; `x*.go`). One process
+holds one person's connection, like one of their devices, and speaks newline-delimited JSON-RPC 2.0 over a
+Unix socket (`rpc.go` for the protocol, `bridge.go` for the methods).
 
-- Runs locally on the user's Mac, spawned by the Tauri parent process.
-- Connects to Instagram / Messenger from the user's home IP and saved
-  session — **not** from a Convolios server.
-- Credentials never leave the device. The Tauri parent stores cookies +
-  device tokens in the macOS Keychain and hands them back to this sidecar
-  on resume.
-- IPC with the parent is a single Unix domain socket speaking
-  newline-delimited JSON-RPC 2.0. See `rpc.go` for the protocol and
-  `bridge.go` for the method list.
+The app ships it (`externalBin` `binaries/meta-bridge`, built by `scripts/build-sidecars.sh`), and the
+device's stack runs one per account (`server/src/sync/bridge.ts`; `BRIDGE_BIN` is set in
+`src-tauri/src/local_stack.rs`). Sessions are sealed with the user's key.
+
+Behaving like a person's own device (send spacing, caps, backoff) lives in `safeguards.go`; the plan is
+`docs/CHATS_PLAN.md` and `docs/ANTI_BAN.md`.
 
 ## Build
 
@@ -19,38 +18,25 @@ Convolios.
 go build -o meta-bridge .
 ```
 
-A debug build is fine for development. For shipped builds, Tauri's sidecar
-bundler invokes `go build -ldflags="-s -w"` through the build hook to
-produce a stripped binary.
+Flags: `--socket <path>` and `--data-dir <dir>` (both required), or `--versions` to print the chat
+libraries this binary was built with, as JSON. Tests: `go test ./...`.
 
-## Run standalone (for protocol debugging)
+## Methods
 
-```
-./meta-bridge --socket /tmp/meta-bridge.sock --mock
-```
+`login`, `resume`, `wa_link` / `wa_cancel_link` (WhatsApp's QR or phone-code link), `x_passcode` (X's chat
+passcode: one check, or skip), `begin_events`,
+`send_message`, `mark_read`, `react`, `edit`, `unsend`, `set_mute`, `set_viewing`, `fetch_history`,
+`download_media`, `avatar`, `group_info`, `export_store`, `logout`, `exit_ip`, `health` (dispatch in
+`rpc.go`). Events go back as notifications (`events.go`); rotated cookies as `cookies_updated`.
 
-`--mock` makes the bridge accept any non-empty credentials and emit a
-synthetic inbound message every 45 s. Use this to exercise the full Rust →
-frontend → Supabase pipeline before wiring up messagix.
-
-The special username `challenge@me` triggers the 2FA path in mock mode.
-The accepted 2FA code is `123456`.
-
-## Implementation status
-
-The bridge imports `go.mau.fi/mautrix-meta` and uses messagix for cookie-based
-login, resume, contact discovery, inbound event handling, and outbound send.
-
-- `Login` / `Resume`: implemented.
-- Event loop / inbound messages: implemented.
-- Cookie rotation: implemented via `cookies_updated` notifications.
-- `SendMessage`: implemented for text DMs via messagix `SendMessageTask`
-  (mirrors mautrix-meta's send path); returns the server message id as
-  `external_id`. Attachment send is not offered for on-device accounts.
+`exit_ip` returns the public address this process's traffic leaves from, read from
+`https://www.cloudflare.com/cdn-cgi/trace` (`bridge.go`). On the device that is the user's own connection. The stack
+calls it on each connect and records it in the account's history on the device (`log_account_connect`), with a
+warning in its log when it changed (`server/src/sync/bridge.ts`).
 
 ## Licensing
 
-This sidecar imports `go.mau.fi/mautrix-meta` and is therefore distributed
+This sidecar imports `go.mau.fi/mautrix-meta` and `go.mau.fi/mautrix-twitter` and is therefore distributed
 under the **GNU AGPL-3.0** — see the `LICENSE` file in this folder. The
 Convolios parent app remains proprietary: the IPC boundary (this JSON-RPC
 socket) is a separate-program boundary per the FSF's own AGPL FAQ, so only
@@ -66,7 +52,6 @@ separately:
 - Public mirror: `https://github.com/plutioandco/convolios-meta-bridge`
   (this folder, kept in sync with each shipped release tag).
 
-The app conveys this offer to users via the in-app About / Open-source
-licenses entry and the website licenses page. When cutting a release, push
-this folder's exact source to the public mirror under the matching tag so the
-published source corresponds to the distributed binary.
+When cutting a release, push this folder's exact source to the public mirror
+under the matching tag so the published source corresponds to the distributed
+binary.

@@ -21,16 +21,41 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"sync"
 	"syscall"
+	"time"
 )
 
 func main() {
 	socketPath := flag.String("socket", "", "Unix socket path to listen on (required)")
+	dataDir := flag.String("data-dir", "", "private directory for session stores (required)")
+	versions := flag.Bool("versions", false, "print the chat libraries this binary was built with, as JSON, and exit")
 	flag.Parse()
+
+	// The server checks these against upstream daily: Meta, WhatsApp and X changes
+	// break old library versions within days (docs/ANTI_BAN.md, stay current).
+	if *versions {
+		out := map[string]string{}
+		if bi, ok := debug.ReadBuildInfo(); ok {
+			for _, d := range bi.Deps {
+				if d.Path == "go.mau.fi/whatsmeow" || d.Path == "go.mau.fi/mautrix-meta" || d.Path == "go.mau.fi/mautrix-twitter" {
+					out[d.Path] = d.Version
+				}
+			}
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(out)
+		return
+	}
 
 	if *socketPath == "" {
 		fatal("--socket is required")
+	}
+	if *dataDir == "" {
+		fatal("--data-dir is required")
+	}
+	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
+		fatal("data dir: %v", err)
 	}
 
 	// Best-effort cleanup of any stale socket file at the requested path
@@ -55,14 +80,13 @@ func main() {
 	// Signal readiness on stdout. The Rust parent reads stdout until it
 	// sees "ready\n" and only then dials the socket. Anything before this
 	// line is treated as diagnostic noise.
+	// The account's address is checked before we say ready: a bad one fails the start.
+	bridge := NewBridge(*dataDir)
 	fmt.Println("ready")
 
-	bridge := NewBridge()
 	srv := NewServer(bridge)
 
-	// Graceful shutdown on SIGINT/SIGTERM. Tauri normally kills us via
-	// SIGKILL on app quit (kill_on_drop on the tokio Child), but being a
-	// good citizen under `lldb`/`kill` is free.
+	// Graceful shutdown on SIGINT/SIGTERM, and when the parent goes away.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	sigs := make(chan os.Signal, 1)
@@ -72,6 +96,17 @@ func main() {
 		cancel()
 		listener.Close()
 	}()
+	// Exit with the parent. A quit or crash that skips the kill would otherwise
+	// leave this process holding live sessions next to the account's new owner.
+	go func(parent int) {
+		for range time.Tick(2 * time.Second) {
+			if os.Getppid() != parent {
+				logf("parent exited; shutting down")
+				sigs <- syscall.SIGTERM
+				return
+			}
+		}
+	}(os.Getppid())
 
 	var wg sync.WaitGroup
 	for {
@@ -102,7 +137,7 @@ func fatal(format string, args ...any) {
 // logf writes a prefixed line to stderr. Stderr is streamed to the Rust
 // parent's log, so every diagnostic ends up in Convolios's own log files.
 func logf(format string, args ...any) {
-	fmt.Fprintf(os.Stderr, "[meta-bridge] "+format+"\n", args...)
+	fmt.Fprintf(os.Stderr, "[chat-bridge] "+format+"\n", args...)
 }
 
 // writeJSON writes a single JSON value followed by a newline. All outbound

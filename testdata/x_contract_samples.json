@@ -1,0 +1,2398 @@
+{
+  "begin_events.already_running": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "begin_events",
+      "params": {
+        "account_id": "1500000000000000001",
+        "backfilled": true
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "status": "already_running"
+      }
+    }
+  },
+  "begin_events.first_import": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "state": {
+              "x": {
+                "polling_cursor": "CUR-SAVED"
+              }
+            }
+          },
+          "type": "sync_progress"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "state": "connected"
+          },
+          "type": "account_status"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "handle": "900000000000000002",
+            "name": "Invented Other",
+            "source": "profile",
+            "username": "invented_other"
+          },
+          "type": "contact"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "name": "Invented Group",
+            "thread_id": "1700000000000000003"
+          },
+          "type": "chat_state"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "invented",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000101",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "invented",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000102",
+            "history": true,
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "1700000000000000003",
+            "thread_kind": "group",
+            "thread_name": "Invented Group"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "invented",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000099",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "invented",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000098",
+            "history": true,
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "1700000000000000003",
+            "thread_kind": "group",
+            "thread_name": "Invented Group"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "invented",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000097",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000007"
+            },
+            "sender": {
+              "handle": "900000000000000007"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000007-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "invented",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000096",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000008"
+            },
+            "sender": {
+              "handle": "900000000000000008"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000008-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "invented",
+            "direction": "outbound",
+            "external_id": "x:1800000000000000095",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000008"
+            },
+            "sender": {
+              "handle": "1500000000000000001",
+              "name": "Invented Person",
+              "username": "invented"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000008-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "backfill": "complete"
+          },
+          "type": "sync_progress"
+        }
+      }
+    ],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "begin_events",
+      "params": {
+        "account_id": "1500000000000000001",
+        "backfilled": false
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "status": "started"
+      }
+    }
+  },
+  "begin_events.restricted": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "detail": "x_error_326",
+            "reason": "x_locked",
+            "state": "restricted"
+          },
+          "type": "account_status"
+        }
+      }
+    ],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "begin_events",
+      "params": {
+        "account_id": "1500000000000000001",
+        "backfilled": true
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "status": "started"
+      }
+    }
+  },
+  "download_media.legacy": {
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "download_media",
+      "params": {
+        "account_id": "1500000000000000001",
+        "media_ref": "{\"v\":1,\"t\":\"legacy\",\"url\":\"https://ton.twitter.com/1.1/ton/data/dm/1/2/abc.jpg\",\"mime\":\"image/jpeg\",\"name\":\"photo.jpg\"}"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "data": "iVBORw0KGgoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "mime": "image/jpeg",
+        "name": "photo.jpg"
+      }
+    }
+  },
+  "event.account_status.connected": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "state": "connected"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.account_status.needs_user.token_invalidated": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "reason": "token_invalidated",
+            "state": "needs_user"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.account_status.needs_user.xchat_passcode_needed": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "reason": "xchat_passcode_needed",
+            "state": "needs_user"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.account_status.needs_user.xchat_passcode_needed.legacy_undecryptable": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "reason": "xchat_passcode_needed",
+            "state": "needs_user"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.account_status.needs_user.xchat_passcode_needed.xchat_undecryptable": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "reason": "xchat_passcode_needed",
+            "state": "needs_user"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.account_status.restricted.x_locked": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "detail": "x_error_326",
+            "reason": "x_locked",
+            "state": "restricted"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.account_status.restricted.x_suspended": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "detail": "x_error_63",
+            "reason": "x_suspended",
+            "state": "restricted"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.account_status.waiting.cursor_reset": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "reason": "disconnected",
+            "state": "waiting"
+          },
+          "type": "account_status"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "state": {
+              "x": {
+                "polling_cursor": "CUR-RESET"
+              }
+            }
+          },
+          "type": "sync_progress"
+        }
+      }
+    ]
+  },
+  "event.account_status.waiting.disconnected": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "reason": "disconnected",
+            "state": "waiting"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.account_status.waiting.rate_limited": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "reason": "rate_limited",
+            "state": "waiting",
+            "until": "<time>"
+          },
+          "type": "account_status"
+        }
+      }
+    ]
+  },
+  "event.contact": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "account_id": "1500000000000000001",
+      "channel": "x",
+      "payload": {
+        "handle": "900000000000000002",
+        "name": "Invented Other",
+        "source": "profile",
+        "username": "invented_other"
+      },
+      "type": "contact"
+    }
+  },
+  "event.group_name.inbox": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "account_id": "1500000000000000001",
+      "channel": "x",
+      "payload": {
+        "name": "Invented Group",
+        "thread_id": "1700000000000000003"
+      },
+      "type": "chat_state"
+    }
+  },
+  "event.group_name.legacy": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "name": "Invented Renamed",
+            "thread_id": "1700000000000000003"
+          },
+          "type": "chat_state"
+        }
+      }
+    ]
+  },
+  "event.group_name.xchat": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "name": "Invented Secret Group",
+            "thread_id": "1700000000000000003"
+          },
+          "type": "chat_state"
+        }
+      }
+    ]
+  },
+  "event.message.legacy": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented hello",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000300",
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      }
+    ]
+  },
+  "event.message.legacy_group": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented group hello",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000308",
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "1700000000000000003",
+            "thread_kind": "group",
+            "thread_name": "Invented Group"
+          },
+          "type": "message_received"
+        }
+      }
+    ]
+  },
+  "event.message.legacy_outbound": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented reply",
+            "direction": "outbound",
+            "external_id": "x:1800000000000000307",
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "1500000000000000001",
+              "name": "Invented Person",
+              "username": "invented"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      }
+    ]
+  },
+  "event.message.legacy_with_reaction": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented liked",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000302",
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "at": "2025-12-17T19:33:20Z",
+            "emoji": "😂",
+            "external_id": "x:1800000000000000302",
+            "from_me": true,
+            "sender": {
+              "handle": "1500000000000000001",
+              "name": "Invented Person",
+              "username": "invented"
+            },
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "reaction"
+        }
+      }
+    ]
+  },
+  "event.message.xchat": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented secret hello",
+            "direction": "inbound",
+            "encrypted": true,
+            "external_id": "x:1800000000000000310",
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      }
+    ]
+  },
+  "event.message.xchat_group": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented secret group hello",
+            "direction": "inbound",
+            "encrypted": true,
+            "external_id": "x:1800000000000000317",
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "1700000000000000003",
+            "thread_kind": "group",
+            "thread_name": "Invented Group"
+          },
+          "type": "message_received"
+        }
+      }
+    ]
+  },
+  "event.message.xchat_photo": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "attachments": [
+              {
+                "height": 480,
+                "kind": "image",
+                "media_ref": "{\"v\":1,\"t\":\"xchat\",\"conv\":\"900000000000000002:1500000000000000001\",\"hash\":\"hashA\",\"kv\":\"1712345678901\",\"key\":{\"sender\":\"900000000000000002\",\"msg\":\"<uuid>\",\"att\":\"a1\"},\"url\":\"https://ton.x.com/i/ton/data/dm/1/2/a.png\",\"mime\":\"image/png\",\"name\":\"photo-1800000000000000311-1.png\"}",
+                "mime": "image/png",
+                "name": "photo-1800000000000000311-1.png",
+                "size": 1234,
+                "width": 640
+              }
+            ],
+            "direction": "inbound",
+            "encrypted": true,
+            "external_id": "x:1800000000000000311",
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      }
+    ]
+  },
+  "event.message_deleted.legacy": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "external_id": "x:1800000000000000300",
+            "for_all": true,
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "message_deleted"
+        }
+      }
+    ]
+  },
+  "event.message_deleted.xchat": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "external_id": "x:1800000000000000310",
+            "for_all": true,
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "message_deleted"
+        }
+      }
+    ]
+  },
+  "event.message_edit.legacy": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented edited",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000301",
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented edited",
+            "edited_at": "2025-12-17T19:33:20Z",
+            "external_id": "x:1800000000000000301",
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "message_edited"
+        }
+      }
+    ]
+  },
+  "event.message_edit.xchat": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented secret fixed",
+            "edited_at": "2025-12-17T19:33:20Z",
+            "external_id": "x:1800000000000000310",
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "message_edited"
+        }
+      }
+    ]
+  },
+  "event.reaction_added.legacy": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "at": "2025-12-17T19:33:20Z",
+            "emoji": "😂",
+            "external_id": "x:1800000000000000300",
+            "from_me": false,
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "reaction"
+        }
+      }
+    ]
+  },
+  "event.reaction_added.xchat": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "at": "2025-12-17T19:33:20Z",
+            "emoji": "👍",
+            "external_id": "x:1800000000000000310",
+            "from_me": false,
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "reaction"
+        }
+      }
+    ]
+  },
+  "event.reaction_removed.legacy": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "at": "2025-12-17T19:33:20Z",
+            "emoji": "",
+            "external_id": "x:1800000000000000300",
+            "from_me": false,
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "reaction"
+        }
+      }
+    ]
+  },
+  "event.reaction_removed.xchat": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "at": "2025-12-17T19:33:20Z",
+            "emoji": "",
+            "external_id": "x:1800000000000000310",
+            "from_me": false,
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "reaction"
+        }
+      }
+    ]
+  },
+  "event.sync_progress.backfill_complete": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "account_id": "1500000000000000001",
+      "channel": "x",
+      "payload": {
+        "backfill": "complete"
+      },
+      "type": "sync_progress"
+    }
+  },
+  "event.sync_progress.safeguards": {
+    "jsonrpc": "2.0",
+    "method": "event",
+    "params": {
+      "account_id": "1500000000000000001",
+      "channel": "x",
+      "payload": {
+        "state": {
+          "sg": {
+            "new_chats": [],
+            "new_chats_locked_until": 0,
+            "paused_until": 0,
+            "refusals": [
+              "<ms>"
+            ],
+            "restricted_end": 0
+          }
+        }
+      },
+      "type": "sync_progress"
+    }
+  },
+  "event.unsupported.xchat": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "direction": "inbound",
+            "encrypted": true,
+            "external_id": "x:1800000000000000318",
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-17T19:33:20Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm",
+            "unsupported": "x_unsupported"
+          },
+          "type": "message_received"
+        }
+      }
+    ]
+  },
+  "export_store.after_passcode": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "export_store",
+      "params": {
+        "account_id": "1500000000000000001"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "none": true
+      }
+    }
+  },
+  "export_store.saved": {
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "export_store",
+      "params": {
+        "account_id": "1500000000000000001"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "data": "<store-bytes>",
+        "name": "x-1500000000000000001.json"
+      }
+    }
+  },
+  "fetch_history.group": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented group history",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000097",
+            "history": true,
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "1700000000000000003",
+            "thread_kind": "group",
+            "thread_name": "Invented Group"
+          },
+          "type": "message_received"
+        }
+      }
+    ],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "fetch_history",
+      "params": {
+        "account_id": "1500000000000000001",
+        "count": 10,
+        "cursor": "1800000000000000100",
+        "thread_id": "1700000000000000003"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "count": 1,
+        "has_more": false
+      }
+    }
+  },
+  "fetch_history.one_to_one": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "attachments": [
+              {
+                "height": 800,
+                "kind": "image",
+                "media_ref": "{\"v\":1,\"t\":\"legacy\",\"url\":\"https://ton.twitter.com/1.1/ton/data/dm/1800000000000000091/1600/abc.jpg\",\"mime\":\"image/jpeg\",\"name\":\"photo-1800000000000000091-1.jpg\"}",
+                "mime": "image/jpeg",
+                "name": "photo-1800000000000000091-1.jpg",
+                "size": 4321,
+                "width": 1200
+              }
+            ],
+            "direction": "inbound",
+            "external_id": "x:1800000000000000091",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented liked",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000092",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "at": "2025-12-06T05:46:40Z",
+            "emoji": "😂",
+            "external_id": "x:1800000000000000092",
+            "from_me": true,
+            "sender": {
+              "handle": "1500000000000000001",
+              "name": "Invented Person",
+              "username": "invented"
+            },
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "reaction"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented edited",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000093",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented edited",
+            "edited_at": "2025-12-06T05:46:40Z",
+            "external_id": "x:1800000000000000093",
+            "thread_id": "900000000000000002-1500000000000000001"
+          },
+          "type": "message_edited"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented plain reply",
+            "direction": "outbound",
+            "external_id": "x:1800000000000000094",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "1500000000000000001",
+              "name": "Invented Person",
+              "username": "invented"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "body_text": "Invented plain hello",
+            "direction": "inbound",
+            "external_id": "x:1800000000000000095",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      },
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "attachments": [
+              {
+                "duration_s": 10,
+                "kind": "video",
+                "media_ref": "{\"v\":1,\"t\":\"legacy\",\"url\":\"https://video.twimg.com/dm_video/1/vid/640x480/high.mp4\",\"mime\":\"video/mp4\",\"name\":\"video-1800000000000000096-1.mp4\"}",
+                "mime": "video/mp4",
+                "name": "video-1800000000000000096-1.mp4"
+              }
+            ],
+            "direction": "inbound",
+            "external_id": "x:1800000000000000096",
+            "history": true,
+            "other_party": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sender": {
+              "handle": "900000000000000002",
+              "name": "Invented Other",
+              "username": "invented_other"
+            },
+            "sent_at": "2025-12-06T05:46:40Z",
+            "thread_id": "900000000000000002-1500000000000000001",
+            "thread_kind": "dm"
+          },
+          "type": "message_received"
+        }
+      }
+    ],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "fetch_history",
+      "params": {
+        "account_id": "1500000000000000001",
+        "count": 10,
+        "cursor": "1800000000000000100",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "count": 6,
+        "cursor": "1800000000000000090",
+        "has_more": true
+      }
+    }
+  },
+  "login.error.key_service_down": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        }
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32000,
+        "data": {
+          "detail": "transient",
+          "reason": "xchat_unreachable"
+        },
+        "message": "the X Chat key service didn't answer"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "login.pin_required": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "display_name": "Invented Person",
+        "status": "pin_required",
+        "username": "invented"
+      }
+    }
+  },
+  "login.rate_limited": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "channel": "x",
+        "status": "rate_limited"
+      }
+    }
+  },
+  "login.restricted.x_locked": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "channel": "x",
+        "detail": "x_locked",
+        "status": "restricted"
+      }
+    }
+  },
+  "login.restricted.x_suspended": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "channel": "x",
+        "detail": "x_suspended",
+        "status": "restricted"
+      }
+    }
+  },
+  "login.success.xchat_locked": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "display_name": "Invented Person",
+        "status": "success",
+        "username": "invented",
+        "xchat": "locked"
+      }
+    }
+  },
+  "login.success.xchat_not_set_up": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "display_name": "Invented Person",
+        "status": "success",
+        "username": "invented",
+        "xchat": "not_set_up"
+      }
+    }
+  },
+  "login.success.xchat_ready": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "keys": {
+          "secret_key": "<invented-key>",
+          "signing_key": "<invented-key>",
+          "signing_key_version": "1800000000000000000"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "display_name": "Invented Person",
+        "keys": {
+          "secret_key": "<invented-key>",
+          "signing_key": "<invented-key>",
+          "signing_key_version": "1800000000000000000"
+        },
+        "status": "success",
+        "username": "invented",
+        "xchat": "ready"
+      }
+    }
+  },
+  "login.token_invalidated": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "login",
+      "params": {
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "channel": "x",
+        "status": "token_invalidated"
+      }
+    }
+  },
+  "resume.rate_limited": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "resume",
+      "params": {
+        "account_id": "1500000000000000001",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "keys": {
+          "secret_key": "<invented-key>",
+          "signing_key": "<invented-key>",
+          "signing_key_version": "1800000000000000000"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "status": "rate_limited"
+      }
+    }
+  },
+  "resume.resumed.fresh": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "resume",
+      "params": {
+        "account_id": "1500000000000000001",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "keys": {
+          "secret_key": "<invented-key>",
+          "signing_key": "<invented-key>",
+          "signing_key_version": "1800000000000000000"
+        },
+        "state": {
+          "db": "x-1500000000000000001.json"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "avatar_url": "",
+        "display_name": "Saved Name",
+        "full": false,
+        "status": "resumed",
+        "username": "saved"
+      }
+    }
+  },
+  "resume.resumed.full": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "resume",
+      "params": {
+        "account_id": "1500000000000000001",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "keys": {
+          "secret_key": "<invented-key>",
+          "signing_key": "<invented-key>",
+          "signing_key_version": "1800000000000000000"
+        },
+        "state": {
+          "db": "x-1500000000000000001.json"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "display_name": "Invented Person",
+        "full": true,
+        "status": "resumed",
+        "username": "invented"
+      }
+    }
+  },
+  "resume.resumed.restricted": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "resume",
+      "params": {
+        "account_id": "1500000000000000001",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "keys": {
+          "secret_key": "<invented-key>",
+          "signing_key": "<invented-key>",
+          "signing_key_version": "1800000000000000000"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "avatar_url": "",
+        "display_name": "",
+        "full": true,
+        "status": "resumed",
+        "username": ""
+      }
+    }
+  },
+  "resume.token_invalidated": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "resume",
+      "params": {
+        "account_id": "1500000000000000001",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "keys": {
+          "secret_key": "<invented-key>",
+          "signing_key": "<invented-key>",
+          "signing_key_version": "1800000000000000000"
+        }
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "status": "token_invalidated"
+      }
+    }
+  },
+  "send_message.attachment": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "send_message",
+      "params": {
+        "account_id": "1500000000000000001",
+        "attachment": {
+          "data": "iVBORw0KGgoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "mime": "image/png",
+          "name": "Invented Photo.png"
+        },
+        "client_id": "client-1",
+        "new_chat": false,
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "attachment": {
+          "height": 8,
+          "kind": "image",
+          "media_ref": "{\"v\":1,\"t\":\"legacy\",\"url\":\"https://ton.twitter.com/1.1/ton/data/dm/400/401/abc.png\",\"mime\":\"image/png\",\"name\":\"photo-1800000000000000400-1.png\"}",
+          "mime": "image/png",
+          "name": "photo-1800000000000000400-1.png",
+          "size": 72,
+          "width": 8
+        },
+        "external_id": "x:1800000000000000400",
+        "sent_at": "2025-12-17T19:33:20Z",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    }
+  },
+  "send_message.error.not_connected": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "reason": "token_invalidated",
+            "state": "needs_user"
+          },
+          "type": "account_status"
+        }
+      }
+    ],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "send_message",
+      "params": {
+        "account_id": "1500000000000000001",
+        "client_id": "client-1",
+        "new_chat": false,
+        "text": "Invented hello",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32012,
+        "data": {
+          "reason": "not_connected",
+          "retryable": true
+        },
+        "message": "not_connected: x send: x_error_32"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "send_message.error.provider_rate_limited": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "send_message",
+      "params": {
+        "account_id": "1500000000000000001",
+        "client_id": "client-1",
+        "new_chat": false,
+        "text": "Invented hello",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32010,
+        "data": {
+          "reason": "provider_rate_limited",
+          "retry_after_ms": "<ms>"
+        },
+        "message": "provider_rate_limited (retry in <d>)"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "send_message.error.x_cannot_message": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "send_message",
+      "params": {
+        "account_id": "1500000000000000001",
+        "client_id": "client-1",
+        "new_chat": false,
+        "text": "Invented hello",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32011,
+        "data": {
+          "reason": "x_cannot_message",
+          "retryable": false
+        },
+        "message": "x_cannot_message: x send: x_error_349"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "send_message.error.x_media_rejected": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "send_message",
+      "params": {
+        "account_id": "1500000000000000001",
+        "attachment": {
+          "data": "AAAAAAAAAAAAAA==",
+          "mime": "application/pdf",
+          "name": "Invented.pdf"
+        },
+        "client_id": "client-1",
+        "new_chat": false,
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32011,
+        "data": {
+          "reason": "x_media_rejected",
+          "retryable": false
+        },
+        "message": "x_media_rejected: x DMs take images, gifs and videos only"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "send_message.error.x_restricted": {
+    "events": [
+      {
+        "jsonrpc": "2.0",
+        "method": "event",
+        "params": {
+          "account_id": "1500000000000000001",
+          "channel": "x",
+          "payload": {
+            "detail": "x_error_326",
+            "reason": "x_locked",
+            "state": "restricted"
+          },
+          "type": "account_status"
+        }
+      }
+    ],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "send_message",
+      "params": {
+        "account_id": "1500000000000000001",
+        "client_id": "client-1",
+        "new_chat": false,
+        "text": "Invented hello",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32011,
+        "data": {
+          "reason": "x_restricted",
+          "retryable": false
+        },
+        "message": "x_restricted: x send: x_error_326"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "send_message.error.x_too_long": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "send_message",
+      "params": {
+        "account_id": "1500000000000000001",
+        "client_id": "client-1",
+        "new_chat": false,
+        "text": "Invented hello",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32011,
+        "data": {
+          "reason": "x_too_long",
+          "retryable": false
+        },
+        "message": "x_too_long: x send: x_error_354"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "send_message.text": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "send_message",
+      "params": {
+        "account_id": "1500000000000000001",
+        "client_id": "client-1",
+        "new_chat": false,
+        "text": "Invented hello",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "external_id": "x:1800000000000000200",
+        "sent_at": "2025-12-17T19:33:20Z",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    }
+  },
+  "x_passcode.error.busy": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "1357"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32000,
+        "data": {
+          "reason": "busy"
+        },
+        "message": "a passcode check is already running"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "x_passcode.error.invalid_pin": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "12345"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32602,
+        "message": "invalid params: pin must be 4 digits"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "x_passcode.error.no_login_waiting": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "2468"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32602,
+        "message": "invalid params: no x sign-in is waiting for a passcode"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "x_passcode.error.xchat_keys_unusable": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "1357"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32000,
+        "data": {
+          "reason": "xchat_keys_unusable"
+        },
+        "message": "the recovered X Chat keys are unusable"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "x_passcode.error.xchat_unreachable": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "1357"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32000,
+        "data": {
+          "detail": "transient",
+          "reason": "xchat_unreachable"
+        },
+        "message": "the X Chat key service didn't answer"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "x_passcode.locked": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "1357"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "display_name": "Invented Person",
+        "status": "locked",
+        "username": "invented",
+        "xchat": "locked"
+      }
+    }
+  },
+  "x_passcode.not_set_up": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "1357"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "display_name": "Invented Person",
+        "status": "not_set_up",
+        "username": "invented",
+        "xchat": "not_set_up"
+      }
+    }
+  },
+  "x_passcode.skipped": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "skip": true
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "display_name": "Invented Person",
+        "status": "skipped",
+        "username": "invented",
+        "xchat": "skipped"
+      }
+    }
+  },
+  "x_passcode.success": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "2468"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "avatar_url": "https://pbs.twimg.com/x.jpg",
+        "channel": "x",
+        "cookies": {
+          "auth_token": "invented-a",
+          "ct0": "invented-c",
+          "twid": "u=1500000000000000001"
+        },
+        "display_name": "Invented Person",
+        "keys": {
+          "secret_key": "<invented-key>",
+          "signing_key": "<invented-key>",
+          "signing_key_version": "1800000000000000000"
+        },
+        "status": "success",
+        "username": "invented",
+        "xchat": "ready"
+      }
+    }
+  },
+  "x_passcode.wrong_pin": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "1357"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "channel": "x",
+        "guesses_left": 3,
+        "status": "wrong_pin"
+      }
+    }
+  },
+  "x_passcode.wrong_pin.no_count": {
+    "events": [],
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "x_passcode",
+      "params": {
+        "account_id": "1500000000000000001",
+        "pin": "1357"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "account_id": "1500000000000000001",
+        "channel": "x",
+        "status": "wrong_pin"
+      }
+    }
+  }
+}
