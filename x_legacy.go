@@ -397,18 +397,31 @@ func xStateInit(state map[string]any) map[string]string {
 // saveState keeps one small cursor and sends the whole x map: the server merges state
 // shallowly, so a partial x map would drop the other keys.
 func (c *xConn) saveState(key, val string) {
-	if val == "" {
-		return
-	}
+	c.saveStates(map[string]string{key: val})
+}
+
+// saveStates saves several keys in one send, so the server never has one without the others.
+// An empty value is not saved.
+func (c *xConn) saveStates(vals map[string]string) {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
-	if c.stopping.Load() || c.xstate[key] == val {
+	if c.stopping.Load() {
 		return
 	}
-	if c.xstate == nil {
-		c.xstate = map[string]string{}
+	changed := false
+	for key, val := range vals {
+		if val == "" || c.xstate[key] == val {
+			continue
+		}
+		if c.xstate == nil {
+			c.xstate = map[string]string{}
+		}
+		c.xstate[key] = val
+		changed = true
 	}
-	c.xstate[key] = val
+	if !changed {
+		return
+	}
 	x := map[string]any{}
 	for k, v := range c.xstate {
 		x[k] = v

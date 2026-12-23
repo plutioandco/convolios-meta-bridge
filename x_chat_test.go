@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rs/zerolog"
 	"go.mau.fi/util/ptr"
 
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
@@ -795,6 +796,85 @@ func TestXChatCatchUpFromSaved(t *testing.T) {
 	}
 }
 
+// A catch-up sends back the message_pull_version X gave with the checkpoint, not the library's
+// own, and saves X's with the sequence id in one save, only when nothing is held back. The fake
+// X answers the whole inbox (a snapshot) to any other pull version and only what came after the
+// checkpoint (a delta) to its own: 0.3.47 asked every reconnect from a current checkpoint with
+// the library's and got all 737 chats each time.
+func TestXChatPullVersion(t *testing.T) {
+	const xPull = 1766400000
+	lib0 := strconv.Itoa(payload.XCHAT_MESSAGE_PULL_VERSION)
+	conn := func(t *testing.T, blocked bool) (*xConn, *xtRec, *xChat, *xcLib, *xtLog, func() []string) {
+		c, rec, fx, lib, proc := xcConn(t, false)
+		proc.blocked = blocked
+		log := &xtLog{}
+		c.log = zerolog.New(log)
+		xtiCaught(fx) // a reconnect: the first import is long done (backfilled)
+		c.saveState(xChatStateSeq, "100")
+		var mu sync.Mutex
+		var sent []string
+		lib.initial = func(_ context.Context, v *payload.GetInitialXChatPageQueryVariables) (*response.GetInitialXChatPageQueryResponse, error) {
+			mu.Lock()
+			sent = append(sent, strconv.Itoa(ptr.Val(v.MessagePullVersion)))
+			mu.Unlock()
+			if ptr.Val(v.MessagePullVersion) == xPull {
+				return xcInit(response.XChatInboxPage{MaxUserSequenceID: ptr.Ptr("300"), MessagePullVersion: ptr.Ptr(xPull),
+					MessageEventsCursor: &response.XChatMessageEventsCursor{MaxLocalSequenceID: "300", PullFinished: true}}), nil
+			}
+			return xcInit(response.XChatInboxPage{MaxUserSequenceID: ptr.Ptr("200"), MessagePullVersion: ptr.Ptr(xPull),
+				InboxCursor: response.XChatInboxCursor{CursorID: "c0", GraphSnapshotID: "g"}}), nil
+		}
+		lib.inbox = func(context.Context, *payload.GetInboxPageRequestQueryVariables) (*response.GetInboxPageRequestQueryResponse, error) {
+			return xcInbox(response.XChatInboxPage{MessagePullVersion: ptr.Ptr(xPull),
+				InboxCursor: response.XChatInboxCursor{PullFinished: true}}), nil
+		}
+		return c, rec, fx, lib, log, func() []string { mu.Lock(); defer mu.Unlock(); return slices.Clone(sent) }
+	}
+
+	t.Run("saved and sent back", func(t *testing.T) {
+		c, rec, fx, lib, log, sent := conn(t, false)
+		states := len(rec.xStates())
+		if err := fx.onConnect(context.Background(), xcNoDrain); err != nil {
+			t.Fatal(err)
+		}
+		snapshot := lib.count("inbox:")
+		xs := rec.xStates()[states:]
+		if err := fx.onConnect(context.Background(), xcNoDrain); err != nil {
+			t.Fatal(err)
+		}
+		if got := lib.count("inbox:") - snapshot; got != 0 {
+			t.Errorf("the second catch-up read the whole inbox again (%d snapshot pages)", got)
+		}
+		if got := sent(); !slices.Equal(got, []string{lib0, strconv.Itoa(xPull)}) {
+			t.Errorf("pull versions sent %v, want [%s %d]", got, lib0, xPull)
+		}
+		if seq, pull := c.stateValue(xChatStateSeq), c.stateValue(xChatStatePull); seq != "300" || pull != strconv.Itoa(xPull) {
+			t.Errorf("saved seq %q pull %q, want 300 and %d", seq, pull, xPull)
+		}
+		if len(xs) != 1 || xs[0][xChatStateSeq] != "200" || xs[0][xChatStatePull] != strconv.Itoa(xPull) {
+			t.Errorf("the first catch-up saved %v, want one save with seq 200 and pull %d", xs, xPull)
+		}
+		if l := log.String(); strings.Count(l, "got the whole inbox") != 1 || !strings.Contains(l, "asked with the library's pull version") {
+			t.Errorf("log %s", l)
+		}
+	})
+
+	t.Run("not saved while held back", func(t *testing.T) {
+		c, _, fx, _, _, sent := conn(t, true)
+		for range 2 {
+			if err := fx.onConnect(context.Background(), xcNoDrain); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if seq, pull := c.stateValue(xChatStateSeq), c.stateValue(xChatStatePull); seq != "100" || pull != "" {
+			t.Errorf("saved seq %q pull %q while held back, want 100 and nothing", seq, pull)
+		}
+		if got := sent(); !slices.Equal(got, []string{lib0, lib0}) {
+			t.Errorf("pull versions sent %v, want the library's both times", got)
+		}
+	})
+}
+
 // A catch-up tells the gap repair where it got to, and before it lets the held live events go:
 // a repair asked for by one of them sends what lies up to that position as history and only
 // what is newer as live.
@@ -847,9 +927,9 @@ func TestXChatDeltaCap(t *testing.T) {
 		return xcInbox(response.XChatInboxPage{
 			MessageEventsCursor: &response.XChatMessageEventsCursor{MaxLocalSequenceID: strconv.Itoa(200 + 100*k)}}), nil
 	}
-	seq, err := fx.catchUp(context.Background(), "155")
-	if err != nil || seq != "300" || lib.count("inbox:") != 1 {
-		t.Fatalf("seq %q err %v, calls %v", seq, err, lib.calls)
+	got, err := fx.catchUp(context.Background(), "155", "")
+	if err != nil || got.seq != "300" || lib.count("inbox:") != 1 {
+		t.Fatalf("seq %q err %v, calls %v", got.seq, err, lib.calls)
 	}
 }
 
@@ -867,7 +947,7 @@ func TestXChatSnapshotCap(t *testing.T) {
 		}
 		return xcInbox(response.XChatInboxPage{InboxCursor: response.XChatInboxCursor{CursorID: "c" + strconv.Itoa(k), GraphSnapshotID: "g"}}), nil
 	}
-	if _, err := fx.catchUp(context.Background(), ""); err != nil || lib.count("inbox:") != 1 {
+	if _, err := fx.catchUp(context.Background(), "", ""); err != nil || lib.count("inbox:") != 1 {
 		t.Fatalf("err %v, calls %v", err, lib.calls)
 	}
 }
@@ -885,7 +965,7 @@ func TestXChatCursorStuck(t *testing.T) {
 		}
 		return xcInbox(same), nil
 	}
-	_, err := fx.catchUp(context.Background(), "")
+	_, err := fx.catchUp(context.Background(), "", "")
 	if err == nil || lib.count("inbox:") != 1 {
 		t.Fatalf("err %v, calls %v", err, lib.calls)
 	}
@@ -901,7 +981,7 @@ func TestXChatPageGap(t *testing.T) {
 	lib.inbox = func(context.Context, *payload.GetInboxPageRequestQueryVariables) (*response.GetInboxPageRequestQueryResponse, error) {
 		return xcInbox(response.XChatInboxPage{InboxCursor: response.XChatInboxCursor{PullFinished: true}}), nil
 	}
-	if _, err := fx.catchUp(context.Background(), ""); err != nil {
+	if _, err := fx.catchUp(context.Background(), "", ""); err != nil {
 		t.Fatal(err)
 	}
 	ini, inb := lib.timesOf("initial:"), lib.timesOf("inbox:")

@@ -131,6 +131,11 @@ const xChatNewestSeq = "9223372036854775807"
 // xChatStateSeq is the state.x key of the last X Chat sequence id the server got.
 const xChatStateSeq = "xchat_max_seq"
 
+// xChatStatePull is the state.x key of X's message_pull_version, saved with the sequence id and
+// sent back with it (reference connector/client.go:737-770 and xchat_reconnect.go:134-139). The
+// library's own value (payload.XCHAT_MESSAGE_PULL_VERSION) is fixed at its release.
+const xChatStatePull = "xchat_pull_version"
+
 // xChatAllMessages is the snapshot boundary given to the processor for an inbox snapshot item
 // of a chat we have sent nothing of yet. A zero boundary makes the library drop every message
 // and notice of the item (it leaves them to the reference's per-room backfill:
@@ -549,7 +554,11 @@ func (x *xChat) onConnect(ctx context.Context, drain twittermeow.XChatLiveDrain)
 	clear(x.hurt)
 	clear(x.keyBad)
 	start := x.failedNow()
-	maxSeq, err := x.catchUp(ctx, published)
+	pull := ""
+	if published != "" {
+		pull = x.c.stateValue(xChatStatePull)
+	}
+	got, err := x.catchUp(ctx, published, pull)
 	if err != nil {
 		if ctx.Err() == nil && !x.c.stopping.Load() {
 			x.c.log.Warn().Str("error", xErrDetail(err)).Msg("x chat catch-up failed")
@@ -557,6 +566,16 @@ func (x *xChat) onConnect(ctx context.Context, drain twittermeow.XChatLiveDrain)
 		}
 		return xQuiet{err} // the library logs it, and hands it to onState
 	}
+	if published != "" && got.snapshot {
+		// X answered the whole inbox though asked for what came after the checkpoint: every
+		// chat is paged again. Said, so a release can count it.
+		if pull != "" {
+			x.c.log.Warn().Msg("x chat catch-up got the whole inbox, not what came after the checkpoint; asked with X's pull version")
+		} else {
+			x.c.log.Warn().Msg("x chat catch-up got the whole inbox, not what came after the checkpoint; asked with the library's pull version")
+		}
+	}
+	maxSeq := got.seq
 	reached := published
 	if xSeqLess(reached, maxSeq) {
 		reached = maxSeq
@@ -567,10 +586,15 @@ func (x *xChat) onConnect(ctx context.Context, drain twittermeow.XChatLiveDrain)
 		return err
 	}
 	// Saved only after the drain and only when nothing is held back (failed events,
-	// unresolved gaps), like the reference (xchat_reconnect.go:515-521).
-	if !x.proc.SequenceCheckpointBlocked() && xSeqLess(published, maxSeq) {
-		x.c.saveState(xChatStateSeq, maxSeq)
-		published = maxSeq
+	// unresolved gaps), like the reference (xchat_reconnect.go:515-521), the pull version with
+	// the sequence id in one save.
+	if !x.proc.SequenceCheckpointBlocked() {
+		save := map[string]string{xChatStatePull: got.pull}
+		if xSeqLess(published, maxSeq) {
+			save[xChatStateSeq] = maxSeq
+			published = maxSeq
+		}
+		x.c.saveStates(save)
 	}
 	first := false
 	x.caughtOnce.Do(func() { first = true; x.caughtUp.Store(true); close(x.caught) })
@@ -914,9 +938,17 @@ func (x *xChat) pageGate(ctx context.Context) bool {
 // position it reached, so the next catch-up goes on from there. A snapshot stops at
 // snapshotPages (5,000 chats); the chats past it are not paged again (the next catch-up is a
 // delta): they come in when they next have news, or by fetch_history.
-func (x *xChat) catchUp(ctx context.Context, published string) (string, error) {
+//
+// pull is the message_pull_version X gave with the checkpoint ("" = the library's own). Asked
+// with the library's, every reconnect on 0.3.47 got the whole inbox though the checkpoint was
+// current; the reference saves X's and sends it back (xchat_reconnect.go:109-139), so this does.
+func (x *xChat) catchUp(ctx context.Context, published, pull string) (xCaught, error) {
+	vars := payload.NewInitialXChatPageQueryVariables(published)
+	if v, err := strconv.Atoi(pull); err == nil {
+		vars.MessagePullVersion = &v
+	}
 	page, err := xChatCall(ctx, func(ctx context.Context) (response.XChatInboxPage, error) {
-		r, err := x.lib.GetInitialXChatPage(x.c.libLog.WithContext(ctx), payload.NewInitialXChatPageQueryVariables(published))
+		r, err := x.lib.GetInitialXChatPage(x.c.libLog.WithContext(ctx), vars)
 		if err != nil {
 			return response.XChatInboxPage{}, err
 		}
@@ -929,27 +961,31 @@ func (x *xChat) catchUp(ctx context.Context, published string) (string, error) {
 		return r.Data.GetInboxPage, nil
 	})
 	if err != nil {
-		return "", err
+		return xCaught{}, err
 	}
+	got := xCaught{snapshot: page.MessageEventsCursor == nil}
 	maxSeq := ""
 	seen := map[string]bool{}
 	for pages := 1; ; pages++ {
 		if err := x.page(ctx, &page); err != nil {
-			return "", err
+			return xCaught{}, err
 		}
 		if s := ptr.Val(page.MaxUserSequenceID); xSeqLess(maxSeq, s) {
 			maxSeq = s
 		}
+		if v := page.MessagePullVersion; v != nil {
+			got.pull = strconv.Itoa(*v) // the newest page's, as the reference keeps it
+		}
 		next, done, err := xChatNextCursor(&page)
 		if err != nil {
-			return "", err
+			return xCaught{}, err
 		}
 		if done {
 			break
 		}
 		key := next.MaxLocalSequenceID + "|" + next.CursorId + "|" + next.GraphSnapshotId
 		if seen[key] {
-			return "", errors.New("x chat inbox cursor did not move")
+			return xCaught{}, errors.New("x chat inbox cursor did not move")
 		}
 		seen[key] = true
 		delta := page.MessageEventsCursor != nil
@@ -965,7 +1001,7 @@ func (x *xChat) catchUp(ctx context.Context, published string) (string, error) {
 			break
 		}
 		if !x.pageGate(ctx) {
-			return "", errors.New("x chat catch-up stopped")
+			return xCaught{}, errors.New("x chat catch-up stopped")
 		}
 		page, err = xChatCall(ctx, func(ctx context.Context) (response.XChatInboxPage, error) {
 			r, err := x.lib.GetInboxPageRequest(x.c.libLog.WithContext(ctx), payload.NewInboxPageRequestQueryVariables(next))
@@ -981,10 +1017,18 @@ func (x *xChat) catchUp(ctx context.Context, published string) (string, error) {
 			return r.Data.GetInboxPage, nil
 		})
 		if err != nil {
-			return "", err
+			return xCaught{}, err
 		}
 	}
-	return maxSeq, nil
+	got.seq = maxSeq
+	return got, nil
+}
+
+// xCaught is where a catch-up got to.
+type xCaught struct {
+	seq      string // the sequence id to save
+	pull     string // X's message_pull_version, from the newest page that gave one ("" none)
+	snapshot bool   // X answered the whole inbox (a snapshot), not the events after the checkpoint
 }
 
 // page feeds one inbox page to the processor: a delta page (events since the checkpoint) or a
