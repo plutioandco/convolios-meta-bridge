@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -192,6 +193,11 @@ type xcProc struct {
 	caps       []string
 	maxHandled string            // MaxHandledSequenceID's answer
 	convSeq    map[string]string // ConversationSequenceID's answer, per conversation
+	persist    func(context.Context, map[string]string) error
+	failing    map[string]string // the events each delta page fails on (seq -> conversation)
+	failed     map[string]string // the failed events it holds
+	unresolved map[string]bool   // conversations with an unresolved gap
+	caughtUp   []string          // MarkConversationCaughtUp's conversations
 }
 
 var _ xChatProc = (*xcProc)(nil)
@@ -214,7 +220,24 @@ func (p *xcProc) MarkConversationGapUnresolved(string) {}
 func (p *xcProc) SequenceCheckpointBlocked() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.blocked
+	return p.blocked || len(p.failed) > 0 || len(p.unresolved) > 0
+}
+func (p *xcProc) SetFailedEventPersistence(failed map[string]string, persist func(context.Context, map[string]string) error) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.failed, p.persist = maps.Clone(failed), persist
+	return nil
+}
+func (p *xcProc) MarkConversationCaughtUp(conv string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.caughtUp = append(p.caughtUp, conv)
+	delete(p.unresolved, conv)
+}
+func (p *xcProc) ConversationGapUnresolved(conv string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.unresolved[conv]
 }
 func (p *xcProc) ConversationSequenceID(conv string) string {
 	p.mu.Lock()
@@ -226,7 +249,25 @@ func (p *xcProc) CapHandledSequenceID(limit string) {
 	p.caps = append(p.caps, limit)
 	p.mu.Unlock()
 }
-func (p *xcProc) ProcessEncodedMessageEvents(context.Context, []string) error { return nil }
+func (p *xcProc) ProcessEncodedMessageEvents(ctx context.Context, _ []string) error {
+	p.mu.Lock()
+	if len(p.failing) == 0 {
+		p.mu.Unlock()
+		return nil
+	}
+	next := maps.Clone(p.failed)
+	if next == nil {
+		next = map[string]string{}
+	}
+	maps.Copy(next, p.failing)
+	p.failed = next
+	persist := p.persist
+	p.mu.Unlock()
+	if persist != nil {
+		return persist(ctx, maps.Clone(next))
+	}
+	return nil
+}
 func (p *xcProc) ProcessKeyChangeEvents(context.Context, *response.XChatInboxItem) error {
 	return nil
 }

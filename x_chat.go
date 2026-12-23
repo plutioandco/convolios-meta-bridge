@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -59,11 +60,14 @@ type xChatLib interface {
 
 // xChatProc is the library's X Chat event processor (decrypt, key fetch, sequence checkpoint).
 type xChatProc interface {
+	SetFailedEventPersistence(failed map[string]string, persist func(context.Context, map[string]string) error) error
 	RetryFailedEventPersistence(ctx context.Context) error
 	ResolveInboxItemFailures(ctx context.Context, item *response.XChatInboxItem) error
 	SetSequenceIDCallback(cb twittermeow.SequenceIDCallback)
 	MaxHandledSequenceID() string
 	MarkConversationGapUnresolved(conv string)
+	MarkConversationCaughtUp(conv string)
+	ConversationGapUnresolved(conv string) bool
 	SequenceCheckpointBlocked() bool
 	ConversationSequenceID(conv string) string
 	CapHandledSequenceID(limit string)
@@ -103,12 +107,13 @@ var xChatPace = struct {
 	importSkips     int           // chats skipped in a row (errors) that end the first import
 	downGrace       time.Duration // a socket drop shorter than this is not reported
 	rateWait        time.Duration // a rate limit with no reset time waits this long
+	failTries       int           // catch-ups an event the processor fails on is asked for again, then given up (settleFailed)
 }{
 	deltaPages: 50, snapshotPages: 250, pageGap: 3 * time.Second, callTimeout: 60 * time.Second,
 	gapEvents: 50, refreshFail: 30 * time.Second, lookHold: 10 * time.Minute, lookWait: 2 * time.Second,
 	mediaMax: 100 << 20, downloadTimeout: 100 * time.Second,
 	sendTimeout: 120 * time.Second, caughtWait: 20 * time.Minute, importSkips: 3,
-	downGrace: 20 * time.Second, rateWait: 5 * time.Minute,
+	downGrace: 20 * time.Second, rateWait: 5 * time.Minute, failTries: 3,
 }
 
 // xChatMaxKeyVersion is what the reference asks with when it holds no key yet
@@ -177,6 +182,20 @@ type xChat struct {
 	// newest xChatMsgCap of them; msgOrder is their order of arrival
 	msgMeta  map[string]xChatMsgMeta
 	msgOrder []string
+
+	// failed: the events the processor could not handle (seq -> conversation), as it hands them
+	// over (persistFailed). failMu is a leaf: the processor calls persistFailed with its own locks
+	// held, so nothing calls the processor under failMu.
+	failMu sync.Mutex
+	failed map[string]string
+	// Kept by the catch-up (catchMu held): catch-ups each pending event was pending at (failTries),
+	// the pending ones no retry can read (unread), and the chats this catch-up left an inbox item
+	// unfinished in (hurt) or failed a key change of (keyBad).
+	failTries map[string]int
+	unread    map[string]bool
+	hurt      map[string]bool
+	keyBad    map[string]bool
+	failSet   bool // the processor hands its failed events here (onConnect)
 }
 
 func newXChat(c *xConn) *xChat {
@@ -193,7 +212,8 @@ func newXChatWith(c *xConn, lib xChatLib, proc xChatProc) *xChat {
 		owned: map[string]bool{}, importSeen: map[string]bool{}, newest: map[string]xChatMark{}, read: map[string]*types.ConversationRead{},
 		gapBusy: map[string]bool{}, refreshFail: map[string]time.Time{}, refreshing: map[string]*xChatRefresh{},
 		keyed: map[string]bool{}, trusted: map[string]bool{}, looks: map[string]time.Time{}, lookWake: make(chan struct{}),
-		msgMeta: map[string]xChatMsgMeta{}}
+		msgMeta:   map[string]xChatMsgMeta{},
+		failTries: map[string]int{}, unread: map[string]bool{}, hurt: map[string]bool{}, keyBad: map[string]bool{}}
 }
 
 // status sets the X Chat source of the account status, never after Stop.
@@ -507,6 +527,16 @@ func (x *xChat) onConnect(ctx context.Context, drain twittermeow.XChatLiveDrain)
 		})
 	}()
 
+	if !x.failSet {
+		// The processor keeps a failed event pending only with this set (reference
+		// connector/client.go:788 restoreXChatFailedEvents, before the first connection): a delta
+		// page then goes on past it, and the checkpoint waits for it. Held in memory: the
+		// checkpoint never passes a pending event, so after a restart the catch-up asks for it again.
+		x.failSet = x.proc.SetFailedEventPersistence(nil, x.persistFailed) == nil
+	}
+	clear(x.hurt)
+	clear(x.keyBad)
+	start := x.failedNow()
 	maxSeq, err := x.catchUp(ctx, published)
 	if err != nil {
 		if ctx.Err() == nil && !x.c.stopping.Load() {
@@ -520,6 +550,7 @@ func (x *xChat) onConnect(ctx context.Context, drain twittermeow.XChatLiveDrain)
 		reached = maxSeq
 	}
 	x.reached.Store(reached) // before the drain: a held live event may ask for a gap repair
+	x.settleFailed(start)    // before the drain too: nothing else feeds the processor meanwhile
 	if err = drain(nil); err != nil {
 		return err
 	}
@@ -833,7 +864,11 @@ func (x *xChat) page(ctx context.Context, page *response.XChatInboxPage) error {
 		if err := x.proc.RetryFailedEventPersistence(ctx); err != nil {
 			return err
 		}
-		return x.proc.ProcessEncodedMessageEvents(ctx, page.EncodedMessageEvents)
+		// An event it can't handle stays pending and the rest of the page goes on (failure
+		// persistence, onConnect); settleFailed decides what becomes of it.
+		err := x.proc.ProcessEncodedMessageEvents(ctx, page.EncodedMessageEvents)
+		x.classify(ctx, "", page.EncodedMessageEvents)
+		return err
 	}
 	if err := x.proc.RetryFailedEventPersistence(ctx); err != nil {
 		return err
@@ -864,10 +899,20 @@ func (x *xChat) page(ctx context.Context, page *response.XChatInboxPage) error {
 		keyErr := x.proc.ProcessKeyChangeEvents(ctx, item)
 		if keyErr != nil {
 			x.proc.MarkConversationGapUnresolved(conv)
+			x.keyBad[conv] = true
 		}
 		ts, seq := x.boundary(thread)
 		if err := x.proc.ProcessMessageAndReadEvents(ctx, item, ts, seq); err != nil {
-			return err
+			if ctx.Err() != nil || x.c.stopping.Load() {
+				return err
+			}
+			// One event it can't handle must not fail the catch-up (it did, every time: Leo's Mac
+			// log 23 Dec). What stopped the item stays pending for settleFailed, so the item's
+			// failures are not resolved here (that would drop them).
+			if err := x.isolate(ctx, item, ts, seq, err); err != nil {
+				return err
+			}
+			continue
 		}
 		if keyErr == nil {
 			if err := x.proc.ResolveInboxItemFailures(ctx, item); err != nil {
@@ -876,6 +921,212 @@ func (x *xChat) page(ctx context.Context, page *response.XChatInboxPage) error {
 		}
 	}
 	return nil
+}
+
+// persistFailed: the processor's failed events, as it saves them (failMu is a leaf: the
+// processor is never called from here).
+func (x *xChat) persistFailed(_ context.Context, m map[string]string) error {
+	x.failMu.Lock()
+	x.failed = maps.Clone(m)
+	x.failMu.Unlock()
+	return nil
+}
+
+// failedNow: the events the processor holds as failed, seq -> conversation.
+func (x *xChat) failedNow() map[string]string {
+	x.failMu.Lock()
+	defer x.failMu.Unlock()
+	return maps.Clone(x.failed)
+}
+
+// classify marks the pending events among encoded that no retry can read (unreadable). conv
+// names an inbox item's chat for events that leave it out ("" on a delta page: they carry it).
+func (x *xChat) classify(ctx context.Context, conv string, encoded []string) {
+	pending := x.failedNow()
+	if len(pending) == 0 {
+		return
+	}
+	for _, e := range encoded {
+		evt, err := twittermeow.DecodeMessageEvent(e)
+		if err != nil {
+			continue
+		}
+		if ptr.Val(evt.ConversationId) == "" {
+			evt.ConversationId = ptr.Ptr(conv)
+		}
+		seq := ptr.Val(evt.SequenceId)
+		if _, ok := pending[seq]; ok && !x.unread[seq] && x.unreadable(ctx, evt) {
+			x.unread[seq] = true
+		}
+	}
+}
+
+// unreadable: a message the processor fails on for good, as its decrypt does it
+// (processMessageCreateEvent): contents that don't decrypt with the key we hold for their
+// version (Leo's Mac log 23 Dec: "secretbox decrypt failed"), plaintext that doesn't parse, user
+// metadata without contents. A key we don't hold yet is not that: a refresh may bring it.
+func (x *xChat) unreadable(ctx context.Context, evt *payload.MessageEvent) bool {
+	if evt.Detail == nil {
+		return false
+	}
+	mce := evt.Detail.MessageCreateEvent
+	if mce == nil || !crypto.SupportsContentsEncryption(mce) {
+		return false
+	}
+	kv := ptr.Val(mce.ConversationKeyVersion)
+	if len(mce.Contents) == 0 {
+		return kv != "" && mce.IsUserMetadata()
+	}
+	if kv == "" {
+		_, err := crypto.ParseMessageEntryContentsBytes(mce.Contents)
+		return err != nil
+	}
+	key, err := x.c.store.GetConversationKey(ctx, ptr.Val(evt.ConversationId), kv)
+	if err != nil || key == nil || len(key.Key) == 0 {
+		return false
+	}
+	ck, err := crypto.MessageContentsKey(key.Key, evt, mce)
+	if err != nil {
+		return true
+	}
+	if mce.IsUserMetadata() {
+		_, err = crypto.DecryptUserMetadataBytes(mce.Contents, ck)
+	} else {
+		_, err = crypto.DecryptMessageEntryContentsBytes(mce.Contents, ck)
+	}
+	return err != nil
+}
+
+// isolate finishes an inbox item the processor stopped at an event (it stops at the first one
+// it can't handle, and leaves the rest of the item, read events too): again without that event,
+// until the rest goes through. What it left out stays pending for settleFailed. An error only
+// when the catch-up is stopping.
+func (x *xChat) isolate(ctx context.Context, item *response.XChatInboxItem, ts time.Time, seq string, err error) error {
+	conv := item.ConversationDetail.ConversationID
+	x.hurt[conv] = true
+	x.c.log.Warn().Str("conversation", xThreadID(conv)).Str("error", xErrDetail(err)).
+		Msg("x chat inbox item stopped at an event; going on without it")
+	msgs := slices.Concat(item.LatestMessageEvents, item.EncodedMessageEvents)
+	if item.LatestNotifiableMessageCreateEvent != "" {
+		msgs = append(msgs, item.LatestNotifiableMessageCreateEvent)
+	}
+	var msgSeqs, readSeqs []string
+	for _, e := range msgs {
+		if evt, err := twittermeow.DecodeMessageEvent(e); err == nil && (evt.Detail == nil || evt.Detail.ConversationKeyChangeEvent == nil) {
+			msgSeqs = append(msgSeqs, ptr.Val(evt.SequenceId))
+		}
+	}
+	for _, r := range item.LatestReadEventsPerParticipant {
+		if evt, err := twittermeow.DecodeMessageEvent(r.LatestMarkConversationReadEvent); err == nil {
+			readSeqs = append(readSeqs, ptr.Val(evt.SequenceId))
+		}
+	}
+	drop := map[string]bool{}
+	for range len(msgSeqs) + len(readSeqs) + 1 {
+		stop := x.stoppedAt(msgSeqs, readSeqs, drop)
+		if stop == "" {
+			break // nothing pending stopped it (an event that doesn't decode): the rest went through
+		}
+		drop[stop] = true
+		err = x.proc.ProcessMessageAndReadEvents(ctx, xChatItemWithout(item, drop), ts, seq)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil || x.c.stopping.Load() {
+			return err
+		}
+	}
+	x.classify(ctx, conv, msgs)
+	return nil
+}
+
+// stoppedAt: the event an item stopped at, the pending message with the smallest sequence id
+// not yet left out (the processor goes in that order, and clears each it handles), else the
+// smallest pending read event; "" for none.
+func (x *xChat) stoppedAt(msgs, reads []string, drop map[string]bool) string {
+	pending := x.failedNow()
+	for _, seqs := range [][]string{msgs, reads} {
+		stop := ""
+		for _, s := range seqs {
+			if _, ok := pending[s]; ok && !drop[s] && (stop == "" || xSeqLess(s, stop)) {
+				stop = s
+			}
+		}
+		if stop != "" {
+			return stop
+		}
+	}
+	return ""
+}
+
+// xChatItemWithout: the item without the events whose sequence id is in drop (one that doesn't
+// decode stays: the processor deals with it as before).
+func xChatItemWithout(item *response.XChatInboxItem, drop map[string]bool) *response.XChatInboxItem {
+	dropped := func(e string) bool {
+		evt, err := twittermeow.DecodeMessageEvent(e)
+		return err == nil && drop[ptr.Val(evt.SequenceId)]
+	}
+	out := *item
+	out.LatestMessageEvents = slices.DeleteFunc(slices.Clone(item.LatestMessageEvents), dropped)
+	out.EncodedMessageEvents = slices.DeleteFunc(slices.Clone(item.EncodedMessageEvents), dropped)
+	if dropped(item.LatestNotifiableMessageCreateEvent) {
+		out.LatestNotifiableMessageCreateEvent = ""
+	}
+	out.LatestReadEventsPerParticipant = slices.DeleteFunc(slices.Clone(item.LatestReadEventsPerParticipant), func(r response.XChatParticipantReadEvent) bool {
+		return dropped(r.LatestMarkConversationReadEvent)
+	})
+	return &out
+}
+
+// settleFailed, after a catch-up went through: each failed event the processor still holds is
+// asked for again by the next catch-ups (the checkpoint waits for it), up to xChatPace.failTries
+// of them; one no retry can read is given up at once. Given up, it no longer holds the
+// checkpoint (SequenceCheckpointBlocked), and nor does a chat it alone left unresolved: the
+// catch-up moves past it, never failing on it again. start: what was held when the catch-up began.
+func (x *xChat) settleFailed(start map[string]string) {
+	pending := x.failedNow()
+	keep := map[string]string{}
+	gave := 0
+	for seq, conv := range pending {
+		x.failTries[seq]++
+		if !x.unread[seq] && x.failTries[seq] < xChatPace.failTries {
+			keep[seq] = conv
+			continue
+		}
+		gave++
+		x.c.log.Warn().Str("conversation", xThreadID(conv)).Str("seq", seq).Bool("unreadable", x.unread[seq]).
+			Int("tries", x.failTries[seq]).Msg("x chat event given up")
+	}
+	for seq := range x.failTries {
+		if _, ok := keep[seq]; !ok {
+			delete(x.failTries, seq)
+			delete(x.unread, seq)
+		}
+	}
+	if gave > 0 {
+		if err := x.proc.SetFailedEventPersistence(keep, x.persistFailed); err != nil {
+			x.c.log.Warn().Str("error", xErrDetail(err)).Msg("x chat failed events not settled")
+			return
+		}
+		x.failMu.Lock()
+		x.failed = maps.Clone(keep)
+		x.failMu.Unlock()
+	}
+	held := map[string]bool{}
+	for _, conv := range keep {
+		held[conv] = true
+	}
+	chats := maps.Clone(x.hurt)
+	for _, m := range []map[string]string{start, pending} {
+		for _, conv := range m {
+			chats[conv] = true
+		}
+	}
+	for conv := range chats {
+		if !held[conv] && !x.keyBad[conv] && x.proc.ConversationGapUnresolved(conv) {
+			x.proc.MarkConversationCaughtUp(conv)
+		}
+	}
 }
 
 // xChatNextCursor is the next inbox page's cursor (reference connector/client.go:690-725).
