@@ -1149,6 +1149,122 @@ func TestXChatNewestPageBound(t *testing.T) {
 	}
 }
 
+// An older page (fetch_history) with a message whose key we don't hold gets one key refresh. If X
+// never answers it, the cursor stays on the page (also when the server had none yet and asked
+// from its oldest message, which the page then moved), and the next ask decrypts it again, until
+// xChatPace.failTries refreshes went to X; an ask held after a failed one asks X nothing and is
+// no try. The old code moved the cursor past it at once, and it was never asked for again. X
+// answering without the key moves the cursor on at once, and so does the next page held back by
+// that answer.
+func TestXChatHistoryKeysNotFetched(t *testing.T) {
+	setup := func(t *testing.T, hold time.Duration) (*xConn, *xtRec, *xChat, *xcLib) {
+		c, rec, fx, lib, _ := xcConn(t, false)
+		xChatPace.refreshFail = hold
+		conv := xchatConvID(xtThread)
+		// 12 and 10 open; 11 is sealed with xcKey's key, which nothing holds yet. Older: 9 sealed, 8 open.
+		newer := []string{xcPageEvt(t, "12", conv), xcSealedEvt(t, "11", conv, false), xcPageEvt(t, "10", conv)}
+		older := []string{xcSealedEvt(t, "9", conv, false), xcPageEvt(t, "8", conv)}
+		lib.conv = func(_ context.Context, v *payload.GetConversationPageQueryVariables) (*response.GetConversationPageQueryResponse, error) {
+			r := &response.GetConversationPageQueryResponse{}
+			r.Data.GetConversationPage.HasMore = true
+			r.Data.GetConversationPage.EncodedMessageEvents = newer
+			if v.MinLocalSequenceID == "10" {
+				r.Data.GetConversationPage.EncodedMessageEvents = older
+			}
+			return r, nil
+		}
+		return c, rec, fx, lib
+	}
+	ask := func(fx *xChat, cursor string) (*HistoryResult, error) {
+		return fx.history(context.Background(), historyParams{AccountID: xtSelf, ThreadID: xtThread, Cursor: cursor})
+	}
+	has := func(rec *xtRec, seq string) bool { return slices.Contains(rec.msgIDs(), xExternalID(seq)) }
+
+	t.Run("X never answers", func(t *testing.T) {
+		_, rec, fx, lib := setup(t, time.Minute)
+		// The server's first older page has no cursor: it asks from its oldest message, 13.
+		res, err := fx.history(context.Background(), historyParams{AccountID: xtSelf, ThreadID: xtThread, BeforeID: xExternalID("13")})
+		if err != nil || res == nil || res.Cursor != "13" || !res.HasMore || res.Count != 2 {
+			t.Fatalf("first page: %+v %v, want 12 and 10 sent and the cursor kept on 13", res, err)
+		}
+		// The refresh failed (errXcNoNetwork). Asks held after it don't go to X and are no try.
+		for i := range xChatPace.failTries {
+			if res, err := ask(fx, "13"); err != nil || res == nil || res.Cursor != "13" || !res.HasMore {
+				t.Fatalf("held ask %d: %+v %v, want the cursor kept on 13", i+1, res, err)
+			}
+		}
+		if !has(rec, "12") || !has(rec, "10") || has(rec, "11") || lib.count("refresh:") != 1 {
+			t.Fatalf("sent %v, refreshes %d, want 12 and 10 and one refresh", rec.msgIDs(), lib.count("refresh:"))
+		}
+		// Each refresh that goes to X and fails is a try; after the last the cursor goes on.
+		xChatPace.refreshFail = 0
+		for try := 2; try < xChatPace.failTries; try++ {
+			if res, err := ask(fx, "13"); err != nil || res == nil || res.Cursor != "13" || lib.count("refresh:") != try {
+				t.Fatalf("try %d: %+v %v, refreshes %d", try, res, err, lib.count("refresh:"))
+			}
+		}
+		res, err = ask(fx, "13")
+		if err != nil || res == nil || res.Cursor != "10" || !res.HasMore || has(rec, "11") || lib.count("refresh:") != xChatPace.failTries {
+			t.Fatalf("try %d goes on: %+v %v, sent %v, refreshes %d", xChatPace.failTries, res, err, rec.msgIDs(), lib.count("refresh:"))
+		}
+	})
+
+	t.Run("every ask held after a failed refresh", func(t *testing.T) {
+		_, rec, fx, lib := setup(t, time.Minute)
+		if res, err := ask(fx, "13"); err != nil || res == nil || res.Cursor != "13" {
+			t.Fatalf("the failed refresh: %+v %v, want the cursor kept on 13", res, err)
+		}
+		// Refreshes failing elsewhere (the live path, a send) could hold every ask, and none is a
+		// try: after xChatPace.pageWaits of them the cursor goes on all the same.
+		for i := 1; i < xChatPace.pageWaits; i++ {
+			if res, err := ask(fx, "13"); err != nil || res == nil || res.Cursor != "13" {
+				t.Fatalf("held ask %d: %+v %v, want the cursor kept on 13", i, res, err)
+			}
+		}
+		res, err := ask(fx, "13")
+		if err != nil || res == nil || res.Cursor != "10" || !res.HasMore || has(rec, "11") || lib.count("refresh:") != 1 {
+			t.Fatalf("held ask %d goes on: %+v %v, sent %v, refreshes %d", xChatPace.pageWaits, res, err, rec.msgIDs(), lib.count("refresh:"))
+		}
+	})
+
+	t.Run("the refresh after the hold brings the key", func(t *testing.T) {
+		c, rec, fx, lib := setup(t, 50*time.Millisecond)
+		if res, err := ask(fx, "13"); err != nil || res == nil || res.Cursor != "13" {
+			t.Fatalf("the failed refresh: %+v %v, want the cursor kept on 13", res, err)
+		}
+		keyErr := make(chan error, 1)
+		lib.refresh = func(ctx context.Context, conv string) error {
+			k := make([]byte, 32)
+			for i := range k {
+				k[i] = byte(i + 1)
+			}
+			keyErr <- c.store.PutConversationKey(ctx, &crypto.ConversationKey{ConversationID: conv, KeyVersion: "1", Key: k, CreatedAt: time.Now()})
+			return nil
+		}
+		time.Sleep(80 * time.Millisecond)
+		res, err := ask(fx, "13")
+		if err != nil || res == nil || res.Cursor != "10" || !has(rec, "11") || lib.count("refresh:") != 2 {
+			t.Fatalf("asked again: %+v %v, sent %v, refreshes %d", res, err, rec.msgIDs(), lib.count("refresh:"))
+		}
+		if err := <-keyErr; err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("X answers without the key", func(t *testing.T) {
+		_, rec, fx, lib := setup(t, time.Minute)
+		lib.refresh = func(context.Context, string) error { return nil }
+		res, err := ask(fx, "13")
+		if err != nil || res == nil || res.Cursor != "10" || has(rec, "11") || lib.count("refresh:") != 1 {
+			t.Fatalf("first page: %+v %v, sent %v, refreshes %d", res, err, rec.msgIDs(), lib.count("refresh:"))
+		}
+		res, err = ask(fx, "10")
+		if err != nil || res == nil || res.Cursor != "8" || !has(rec, "8") || has(rec, "9") || lib.count("refresh:") != 1 {
+			t.Fatalf("the next page, held back by that answer: %+v %v, sent %v, refreshes %d", res, err, rec.msgIDs(), lib.count("refresh:"))
+		}
+	})
+}
+
 // What onGap and onConnect hand back goes into the library's own log lines
 // (xchat_processor.go:688, websocket.go:206-248): a code or a status, never X's words (real X,
 // 19 Dec 2026: a 422 answer was printed whole). It is still the error the library and onState
@@ -1216,9 +1332,9 @@ func TestXChatDownloadTimeoutDefault(t *testing.T) {
 	}
 }
 
-// X Chat pages carry no reads: the account's own newest (the inbox's, before the import's pages)
-// goes again after a page's messages, so what it covers is read here. Someone else's read is not
-// the account's; a page with nothing new sends none.
+// The account's own newest read (here the inbox's, before the import's pages) goes again after a
+// page's messages, so what it covers is read here. Someone else's read is not the account's; a
+// page with nothing new sends none.
 func TestXChatReadAfterPage(t *testing.T) {
 	_, rec, fx, _, _ := xcConn(t, false)
 	conv := xchatConvID(xtThread)
@@ -1250,5 +1366,275 @@ func TestXChatReadAfterPage(t *testing.T) {
 	fx.emitPage(xtThread, []xChatPageEvt{{"802", xcMsg("802", conv, xtOther)}}, "", "", true, true)
 	if o := rec.readOrder(); o[len(o)-1] != "r "+xtThread+" x:807 read_self" || o[len(o)-2] != "m x:802" {
 		t.Fatalf("after a newer read: %v", o)
+	}
+}
+
+// X Chat pages carry reads (MarkConversationReadEvent), as the live path has them: the account's
+// own read on a page is kept with the inbox's (newer only) and goes after the page's messages, so
+// the server keeps it for the chat and the messages it covers are read, also ones that come in
+// later. A group's read works as a DM's. Someone else's read on a page goes nowhere (the server
+// takes only read_self). The old code dropped every read on a page: the group's page below sent
+// its 5 messages and no read, so 11..15, caught up after the read on X, stayed unread.
+func TestXChatPageReads(t *testing.T) {
+	c, rec, fx, lib, _ := xcConn(t, false)
+	xtiCaught(fx)
+	group, dm := xchatConvID(xtGroup), xchatConvID(xtThread)
+	xcKey(t, c, group)
+	xcKey(t, c, dm)
+	const seen1, seen0, seen2 = 1766000300000, 1766000100000, 1766000500000
+	read := func(seq, conv, sender, upTo string, seenMs int64) string {
+		return xcEncEvt(t, &payload.MessageEvent{SequenceId: ptr.Ptr(seq), MessageId: ptr.Ptr("m" + seq),
+			SenderId: ptr.Ptr(sender), ConversationId: ptr.Ptr(conv), CreatedAtMsec: ptr.Ptr(xtSentMs),
+			Detail: &payload.MessageEventDetail{MarkConversationReadEvent: &payload.MarkConversationReadEvent{
+				SeenUntilSequenceId: ptr.Ptr(upTo), SeenAtMillis: ptr.Ptr(seenMs)}}})
+	}
+	var page []string
+	lib.conv = func(context.Context, *payload.GetConversationPageQueryVariables) (*response.GetConversationPageQueryResponse, error) {
+		r := &response.GetConversationPageQueryResponse{}
+		r.Data.GetConversationPage.HasMore = true
+		r.Data.GetConversationPage.EncodedMessageEvents = page
+		return r, nil
+	}
+	ask := func(thread, cursor string, want int) {
+		t.Helper()
+		res, err := fx.history(context.Background(), historyParams{AccountID: xtSelf, ThreadID: thread, Cursor: cursor})
+		if err != nil || res == nil || res.Count != want {
+			t.Fatalf("history of %s from %q: %+v %v, want %d messages", thread, cursor, res, err, want)
+		}
+	}
+	last := func(n int) []string {
+		o := rec.readOrder()
+		return o[max(len(o)-n, 0):]
+	}
+
+	// The group, newest first: Leo read it up to 20 on X (event 21), Bo up to 15 (event 17); the
+	// page brings 15..11, older than Leo's read.
+	page = []string{read("21", group, xtSelf, "20", seen1), read("17", group, xtOther, "15", seen1),
+		xcPageEvt(t, "15", group), xcPageEvt(t, "14", group), xcPageEvt(t, "13", group), xcPageEvt(t, "12", group), xcPageEvt(t, "11", group)}
+	ask(xtGroup, "", 5)
+	want := []string{"m x:15", "m x:14", "m x:13", "m x:12", "m x:11", "r " + xtGroup + " x:20 read_self"}
+	if o := rec.readOrder(); !slices.Equal(o, want) {
+		t.Fatalf("the group's page sent %q, want %q", o, want)
+	}
+	if rs := rec.receipts(); len(rs) != 1 || rs[0].ReadUpTo == nil || !rs[0].ReadUpTo.Equal(time.UnixMilli(seen1)) || rs[0].From.Handle != xtSelf {
+		t.Fatalf("the group read: %+v", rs)
+	}
+	// An older page with an older read of Leo's: the kept one (up to 20) goes again, not it.
+	page = []string{read("10", group, xtSelf, "9", seen0), xcPageEvt(t, "8", group)}
+	ask(xtGroup, "11", 1)
+	if o := last(2); !slices.Equal(o, []string{"m x:8", "r " + xtGroup + " x:20 read_self"}) {
+		t.Fatalf("an older read on an older page: %q", o)
+	}
+
+	// The DM, the same: a page of Leo's read alone (nothing kept before) sends it; Bo's read alone
+	// sends nothing; a page with messages and only Bo's read sends Leo's kept read after them.
+	page = []string{read("41", dm, xtSelf, "39", seen2)}
+	ask(xtThread, "", 0)
+	if o := last(1); !slices.Equal(o, []string{"r " + xtThread + " x:39 read_self"}) {
+		t.Fatalf("the DM's read alone: %q", o)
+	}
+	n := len(rec.readOrder())
+	page = []string{read("42", dm, xtOther, "41", seen2)}
+	ask(xtThread, "", 0)
+	if o := rec.readOrder(); len(o) != n {
+		t.Fatalf("Bo's read sent %q", o[n:])
+	}
+	page = []string{read("38", dm, xtOther, "37", seen0), xcPageEvt(t, "37", dm), xcPageEvt(t, "36", dm)}
+	ask(xtThread, "39", 2)
+	if o := last(3); !slices.Equal(o, []string{"m x:37", "m x:36", "r " + xtThread + " x:39 read_self"}) {
+		t.Fatalf("the DM's older page: %q", o)
+	}
+	for _, r := range rec.receipts() {
+		if r.Type != "read_self" {
+			t.Fatalf("someone else's read went out: %+v", r)
+		}
+	}
+}
+
+// xcEntryEvt is one event of conv from sender as a conversation page carries it (base64 thrift,
+// contents unencrypted): a message, a reaction or an edit, by entry.
+func xcEntryEvt(t *testing.T, seq, conv, sender string, entry *payload.MessageEntryContents) string {
+	t.Helper()
+	contents, err := payload.Encode(&payload.MessageEntryHolder{Contents: entry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return xcEncEvt(t, &payload.MessageEvent{SequenceId: ptr.Ptr(seq), MessageId: ptr.Ptr("m" + seq),
+		SenderId: ptr.Ptr(sender), ConversationId: ptr.Ptr(conv), CreatedAtMsec: ptr.Ptr(xtSentMs),
+		Detail: &payload.MessageEventDetail{MessageCreateEvent: &payload.MessageCreateEvent{Contents: contents}}})
+}
+
+// xcDeleteEvt is sender removing seqs of conv for everyone, as a conversation page carries it.
+func xcDeleteEvt(t *testing.T, seq, conv, sender string, seqs ...string) string {
+	t.Helper()
+	return xcEncEvt(t, &payload.MessageEvent{SequenceId: ptr.Ptr(seq), MessageId: ptr.Ptr("m" + seq),
+		SenderId: ptr.Ptr(sender), ConversationId: ptr.Ptr(conv), CreatedAtMsec: ptr.Ptr(xtSentMs),
+		Detail: &payload.MessageEventDetail{MessageDeleteEvent: &payload.MessageDeleteEvent{SequenceIds: seqs}}})
+}
+
+func xcEncEvt(t *testing.T, evt *payload.MessageEvent) string {
+	t.Helper()
+	b, err := payload.Encode(evt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+// xcChangeOrder is what went out for messages, reactions, edits and deletes, in order: "m x:1",
+// "react x:1 👍" ("react x:1 -" removed), "edit x:1 words", "del x:1".
+func xcChangeOrder(rec *xtRec) []string {
+	var out []string
+	for _, e := range rec.all() {
+		switch p := e.payload.(type) {
+		case Message:
+			out = append(out, "m "+p.ExternalID)
+		case *Reaction:
+			emoji := p.Emoji
+			if emoji == "" {
+				emoji = "-"
+			}
+			out = append(out, "react "+p.ExternalID+" "+emoji)
+		case *MessageEdit:
+			out = append(out, "edit "+p.ExternalID+" "+p.BodyText)
+		case *MessageDelete:
+			out = append(out, "del "+p.ExternalID)
+		}
+	}
+	return out
+}
+
+// An older X Chat page (fetch_history) carries the reactions, edits and deletes made in it, as the
+// live path does: one made while the socket was down reaches the server only this way. The old
+// code sent the page's messages alone. They go after the page's messages, oldest first, each once
+// (a page asked again sends its messages again, not its reactions: an old one would undo a newer
+// one). A reaction to a message the server doesn't hold yet (it is on an older page, or older than
+// what the import reached) goes again after that message comes.
+func TestXChatPageChanges(t *testing.T) {
+	c, rec, fx, lib, _ := xcConn(t, false)
+	conv := xchatConvID(xtThread)
+	xcKey(t, c, conv)
+	xtiCaught(fx)
+	react := func(seq, sender, target, emoji string) string {
+		return xcEntryEvt(t, seq, conv, sender, &payload.MessageEntryContents{
+			ReactionAdd: &payload.MessageReactionAdd{MessageSequenceId: ptr.Ptr(target), Emoji: ptr.Ptr(emoji)}})
+	}
+	unreact := func(seq, sender, target string) string {
+		return xcEntryEvt(t, seq, conv, sender, &payload.MessageEntryContents{
+			ReactionRemove: &payload.MessageReactionRemove{MessageSequenceId: ptr.Ptr(target), Emoji: ptr.Ptr("👍")}})
+	}
+	edit := func(seq, target, text string) string {
+		return xcEntryEvt(t, seq, conv, xtOther, &payload.MessageEntryContents{
+			MessageEdit: &payload.MessageEdit{MessageSequenceId: ptr.Ptr(target), UpdatedText: ptr.Ptr(text)}})
+	}
+	// Newest first, as X sends them. 106 reacts to 90, on the older page.
+	newer := []string{
+		react("106", xtOther, "90", "❤️"), xcDeleteEvt(t, "105", conv, xtSelf, "101"), unreact("104", xtSelf, "100"),
+		edit("103", "101", "invented, edited"), react("102", xtSelf, "100", "👍"),
+		xcPageEvt(t, "101", conv), xcPageEvt(t, "100", conv),
+	}
+	older := []string{xcPageEvt(t, "90", conv), xcPageEvt(t, "80", conv)}
+	lib.conv = func(_ context.Context, v *payload.GetConversationPageQueryVariables) (*response.GetConversationPageQueryResponse, error) {
+		r := &response.GetConversationPageQueryResponse{}
+		r.Data.GetConversationPage.HasMore = true
+		r.Data.GetConversationPage.EncodedMessageEvents = newer
+		if v.MinLocalSequenceID == "100" {
+			r.Data.GetConversationPage.HasMore = false
+			r.Data.GetConversationPage.EncodedMessageEvents = older
+		}
+		return r, nil
+	}
+	ask := func(cursor string) *HistoryResult {
+		t.Helper()
+		res, err := fx.history(context.Background(), historyParams{AccountID: xtSelf, ThreadID: xtThread, Cursor: cursor})
+		if err != nil || res == nil {
+			t.Fatalf("history from %q: %+v %v", cursor, res, err)
+		}
+		return res
+	}
+	if res := ask(""); res.Count != 2 || res.Cursor != "100" || !res.HasMore {
+		t.Fatalf("newer page: %+v", res)
+	}
+	want := []string{"m x:101", "m x:100", "react x:100 👍", "edit x:101 invented, edited", "react x:100 -", "del x:101", "react x:90 ❤️"}
+	if o := xcChangeOrder(rec); !slices.Equal(o, want) {
+		t.Fatalf("newer page sent %q, want %q", o, want)
+	}
+	// Asked again: its messages again (the server drops repeats), its changes not.
+	ask("")
+	want = append(want, "m x:101", "m x:100")
+	if o := xcChangeOrder(rec); !slices.Equal(o, want) {
+		t.Fatalf("asked again, sent %q, want %q", o, want)
+	}
+	// A reaction made live to 80, a message this process never fetched.
+	r80 := &types.MessageReactionCreate{ID: "107", Time: xtSentMs, ConversationID: conv, MessageID: "80",
+		EmojiReaction: "🔥", SenderID: xtOther}
+	if !fx.onEvent(context.Background(), r80) {
+		t.Fatal("live reaction not handled")
+	}
+	want = append(want, "react x:80 🔥")
+	// The older page: its messages (newest first, as X sends them), then the reactions held for
+	// them, oldest first.
+	if res := ask("100"); res.Count != 2 || res.HasMore || res.Cursor != "" {
+		t.Fatalf("older page: %+v", res)
+	}
+	want = append(want, "m x:90", "m x:80", "react x:90 ❤️", "react x:80 🔥")
+	if o := xcChangeOrder(rec); !slices.Equal(o, want) {
+		t.Fatalf("older page sent %q, want %q", o, want)
+	}
+	// Sent again once: the hold is empty, and the chat's first message is in.
+	ask("100")
+	want = append(want, "m x:90", "m x:80")
+	if o := xcChangeOrder(rec); !slices.Equal(o, want) {
+		t.Fatalf("older page asked again, sent %q, want %q", o, want)
+	}
+	fx.mu.Lock()
+	held := len(fx.held)
+	fx.mu.Unlock()
+	if held != 0 {
+		t.Fatalf("%d threads still hold changes", held)
+	}
+}
+
+// A reaction to a message on the same page is not held: it went after that message. The hold of a
+// thread keeps its newest xChatHeldCap, and once a change of a message is held the later ones are
+// too, so they go again in order (an add then a removal stays removed).
+func TestXChatHeldChanges(t *testing.T) {
+	_, rec, fx, _, _ := xcConn(t, false)
+	conv := xchatConvID(xtThread)
+	xtiCaught(fx)
+	rc := func(seq, target, emoji string) xChatPageEvt {
+		r := &types.MessageReaction{ID: seq, Time: xtSentMs, ConversationID: conv, MessageID: target, EmojiReaction: emoji, SenderID: xtOther}
+		if emoji == "" {
+			return xChatPageEvt{seq, (*types.MessageReactionDelete)(r)}
+		}
+		return xChatPageEvt{seq, (*types.MessageReactionCreate)(r)}
+	}
+	fx.emitPage(xtThread, []xChatPageEvt{rc("502", "501", "👍"), {"501", xcMsg("501", conv, xtOther)}}, "", "", true, true)
+	// 400 is unknown: its add is held; 401 is fetched just after, so the removal's hold follows the add's.
+	fx.emitPage(xtThread, []xChatPageEvt{rc("503", "400", "👍")}, "", "", true, true)
+	fx.remember(xtThread, xcMsg("400", conv, xtOther))
+	fx.emitPage(xtThread, []xChatPageEvt{rc("504", "400", "")}, "", "", true, true)
+	fx.mu.Lock()
+	var held []string
+	for _, h := range fx.held[xtThread] {
+		held = append(held, h.seq)
+	}
+	fx.mu.Unlock()
+	if !slices.Equal(held, []string{"503", "504"}) {
+		t.Fatalf("held %v, want 503 and 504", held)
+	}
+	fx.emitPage(xtThread, []xChatPageEvt{{"400", xcMsg("400", conv, xtOther)}}, "", "", true, true)
+	want := []string{"m x:501", "react x:501 👍", "react x:400 👍", "react x:400 -", "m x:400", "react x:400 👍", "react x:400 -"}
+	if o := xcChangeOrder(rec); !slices.Equal(o, want) {
+		t.Fatalf("sent %q, want %q", o, want)
+	}
+	for i := range xChatHeldCap + 5 {
+		fx.emitPage(xtThread, []xChatPageEvt{rc(strconv.Itoa(1000+i), "300", "👍")}, "", "", true, true)
+	}
+	fx.mu.Lock()
+	hs := slices.Clone(fx.held[xtThread])
+	fx.mu.Unlock()
+	if len(hs) != xChatHeldCap || hs[0].seq != "1005" || hs[len(hs)-1].seq != "1104" {
+		t.Fatalf("held %d, want the newest %d (1005 to 1104)", len(hs), xChatHeldCap)
 	}
 }

@@ -175,9 +175,11 @@ logout = drop our copy only (never X's logout).
 - `chat_state` `{thread_id, name}` for group names.
 - `receipt` `{thread_id, external_ids:["x:<last read id>"], type:"read_self"|"read", from, at, read_up_to}` (ADDED 23 Dec):
   how far a chat is read on X. `read_self` = this account read it (on X's app or x.com), so those messages clear here;
-  `read` = the other person did. From X's read events (legacy conversation_read, X Chat mark-read) and from the inbox's
-  last read id, kept per conversation and sent after each page's messages (inbox, conversation and history pages, and
-  X Chat pages), since the stack marks only messages it already has. Inbound only: nothing is sent to X (ANTI_BAN T4).
+  `read` = the other person did. From X's read events (legacy conversation_read, X Chat mark-read, live and on X Chat
+  pages) and from the inbox's last read id. This account's newest is kept per conversation and sent after each page's
+  messages (inbox, conversation and history pages, and X Chat pages; an X Chat page with a newer one of ours sends it
+  even with no message); the stack keeps it per chat (059), so a message older than it that comes later is read too.
+  A read of someone else's on an X Chat page is not sent. Inbound only: nothing is sent to X (ANTI_BAN T4).
 - `cookies_updated {cookies}` after any page load that changed the jar.
 - `sync_progress {backfill:"complete"}` once the first import is done; `sync_progress {state:{...}}` for small non-secret cursors
   (polling cursor, max handled sequence id, safeguards `sg`). Nothing secret goes in `state`: it is stored unsealed.

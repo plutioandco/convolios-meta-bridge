@@ -16,12 +16,14 @@ import (
 	"errors"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"go.mau.fi/util/ptr"
+	"go.mau.fi/util/variationselector"
 
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
@@ -108,12 +110,13 @@ var xChatPace = struct {
 	downGrace       time.Duration // a socket drop shorter than this is not reported
 	rateWait        time.Duration // a rate limit with no reset time waits this long
 	failTries       int           // catch-ups an event the processor fails on is asked for again, then given up (settleFailed)
+	pageWaits       int           // asks of one older page held after a failed key refresh (no try: holdPage), at most
 }{
 	deltaPages: 50, snapshotPages: 250, pageGap: 3 * time.Second, callTimeout: 60 * time.Second,
 	gapEvents: 50, refreshFail: 30 * time.Second, lookHold: 10 * time.Minute, lookWait: 2 * time.Second,
 	mediaMax: 100 << 20, downloadTimeout: 100 * time.Second,
 	sendTimeout: 120 * time.Second, caughtWait: 20 * time.Minute, importSkips: 3,
-	downGrace: 20 * time.Second, rateWait: 5 * time.Minute, failTries: 3,
+	downGrace: 20 * time.Second, rateWait: 5 * time.Minute, failTries: 3, pageWaits: 6,
 }
 
 // xChatMaxKeyVersion is what the reference asks with when it holds no key yet
@@ -168,6 +171,8 @@ type xChat struct {
 	newest      map[string]xChatMark     // thread -> newest message sent to the server
 	gapBusy     map[string]bool          // conversations whose gap is being repaired
 	refreshFail map[string]time.Time     // conversation -> last failed or keyless key refresh
+	refreshOK   map[string]time.Time     // conversation -> when X last answered a key refresh (none since one failed)
+	pageTries   map[string]xChatPageAsks // "conv/before" -> asks of that older page whose keys X didn't answer
 	refreshing  map[string]*xChatRefresh // conversation -> key refresh in flight
 	keyed       map[string]bool          // threads X has a conversation key for, ours to open or not (never unset)
 	trusted     map[string]bool          // thread -> what X Chat says: false = still a message request (true is never unset)
@@ -182,6 +187,9 @@ type xChat struct {
 	// newest xChatMsgCap of them; msgOrder is their order of arrival
 	msgMeta  map[string]xChatMsgMeta
 	msgOrder []string
+	// thread -> reactions and edits whose message the server may not hold yet (hold), oldest
+	// first, the newest xChatHeldCap of each thread
+	held map[string][]xChatPageEvt
 
 	// failed: the events the processor could not handle (seq -> conversation), as it hands them
 	// over (persistFailed). failMu is a leaf: the processor calls persistFailed with its own locks
@@ -211,8 +219,9 @@ func newXChatWith(c *xConn, lib xChatLib, proc xChatProc) *xChat {
 	return &xChat{c: c, lib: lib, proc: proc, caught: make(chan struct{}), imported: make(chan struct{}),
 		owned: map[string]bool{}, importSeen: map[string]bool{}, newest: map[string]xChatMark{}, read: map[string]*types.ConversationRead{},
 		gapBusy: map[string]bool{}, refreshFail: map[string]time.Time{}, refreshing: map[string]*xChatRefresh{},
+		refreshOK: map[string]time.Time{}, pageTries: map[string]xChatPageAsks{},
 		keyed: map[string]bool{}, trusted: map[string]bool{}, looks: map[string]time.Time{}, lookWake: make(chan struct{}),
-		msgMeta:   map[string]xChatMsgMeta{},
+		msgMeta: map[string]xChatMsgMeta{}, held: map[string][]xChatPageEvt{},
 		failTries: map[string]int{}, unread: map[string]bool{}, hurt: map[string]bool{}, keyBad: map[string]bool{}}
 }
 
@@ -223,31 +232,34 @@ func (x *xChat) status(st *AccountStatus) {
 	}
 }
 
-// mark keeps the newest message of a thread sent to the server, and the account's own newest read.
-func (x *xChat) mark(thread string, evt types.TwitterEvent) {
+// mark keeps the newest message of a thread sent to the server, and the account's own newest read
+// (newer: a read of ours kept as the newest).
+func (x *xChat) mark(thread string, evt types.TwitterEvent) (newer bool) {
 	if r, ok := evt.(*types.ConversationRead); ok {
 		if r.SenderID == "" || r.SenderID == x.c.accountID {
 			x.mu.Lock()
 			if old := x.read[thread]; old == nil || r.ID == "" || old.ID == "" || xSeqLess(old.ID, r.ID) {
 				x.read[thread] = r
+				newer = true
 			}
 			x.mu.Unlock()
 		}
-		return
+		return newer
 	}
 	m, ok := evt.(*types.Message)
 	if !ok || m.SequenceID == "" {
-		return
+		return false
 	}
 	ts := methods.ParseMsecTimestamp(m.Time)
 	if ts.IsZero() {
-		return
+		return false
 	}
 	x.mu.Lock()
 	if old, ok := x.newest[thread]; !ok || ts.After(old.ts) {
 		x.newest[thread] = xChatMark{ts: ts, seq: m.SequenceID}
 	}
 	x.mu.Unlock()
+	return false
 }
 
 // xChatMsgCap bounds msgMeta: replies go to recent messages, and an older one goes as text alone.
@@ -666,13 +678,18 @@ func (x *xChat) importConv(conv string) (ok, skipped bool) {
 // emitPage sends a conversation page's events after prev and before cur ("" = no bound).
 // once: each event goes out once (seen "xc:"+seq, shared with the live path); fetch_history
 // sends what it is asked for again (the server's external_id drops repeats). Group renames
-// inside a page are history: never sent as the current name. Pages carry no reads: the
-// account's own newest (the inbox's, before the page) goes again after the page's messages, or
-// the recent ones would stay unread (the server marks only what it holds). It gives the
-// messages sent.
+// inside a page are history: never sent as the current name. Reactions, edits and deletes go
+// after the messages (emitChanges). The account's own reads on the page are kept with the
+// inbox's (mark, newer only), and its newest goes after the page's messages whenever the page sent
+// one or brought a newer read: the server keeps it for the chat (059), so a message older than it
+// that comes later is read too. Anyone else's read on a page goes nowhere (the server takes only
+// read_self). It gives the messages sent.
 func (x *xChat) emitPage(thread string, evs []xChatPageEvt, prev, cur string, history, once bool) int {
 	cx := x.convCtx(thread, history)
 	n := 0
+	var changes []xChatPageEvt
+	newer := false
+	here := map[string]bool{}
 	for _, e := range evs {
 		x.remember(thread, e.evt)
 		if prev != "" && !xSeqLess(prev, e.seq) {
@@ -681,6 +698,15 @@ func (x *xChat) emitPage(thread string, evs []xChatPageEvt, prev, cur string, hi
 		if cur != "" && !xSeqLess(e.seq, cur) {
 			continue
 		}
+		if _, ok := e.evt.(*types.ConversationRead); ok {
+			newer = x.mark(thread, e.evt) || newer
+			continue
+		}
+		if xChatIsChange(e.evt) {
+			changes = append(changes, e)
+			continue
+		}
+		here[e.seq] = true
 		if once && e.seq != "" && !x.c.seen.add("xc:"+e.seq) {
 			continue
 		}
@@ -695,15 +721,125 @@ func (x *xChat) emitPage(thread string, evs []xChatPageEvt, prev, cur string, hi
 		}
 		x.mark(thread, e.evt)
 	}
+	x.emitChanges(cx, thread, changes, here)
 	x.mu.Lock()
 	r := x.read[thread]
 	x.mu.Unlock()
-	if n > 0 && r != nil {
+	if (n > 0 || newer) && r != nil {
 		for _, o := range xConvEvent(cx, r) {
 			x.c.emitOut(o)
 		}
 	}
 	return n
+}
+
+// emitChanges sends a page's reactions, edits and deletes after its messages, oldest first: the
+// server drops a reaction or an edit for a message it doesn't hold yet (chatIngest), and keeps a
+// sender's last reaction. Each goes once (seen "xc:"+seq, shared with the live path), even when
+// fetch_history asks for the page again: an old reaction sent again would undo a newer one. The
+// changes held for a message in this page's bounds (here) go again with them, in order.
+func (x *xChat) emitChanges(cx xConvCtx, thread string, page []xChatPageEvt, here map[string]bool) {
+	var out []xChatPageEvt
+	x.mu.Lock()
+	if hs := x.held[thread]; len(hs) > 0 {
+		keep := hs[:0:0]
+		for _, h := range hs {
+			if here[xChatChangeTarget(h.evt)] {
+				out = append(out, h)
+			} else {
+				keep = append(keep, h)
+			}
+		}
+		if len(keep) > 0 {
+			x.held[thread] = keep
+		} else {
+			delete(x.held, thread)
+		}
+	}
+	x.mu.Unlock()
+	var fresh []xChatPageEvt
+	for _, e := range page {
+		if e.seq == "" || x.c.seen.add("xc:"+e.seq) {
+			fresh = append(fresh, e)
+		}
+	}
+	out = append(out, fresh...)
+	slices.SortStableFunc(out, func(a, b xChatPageEvt) int {
+		switch {
+		case xSeqLess(a.seq, b.seq):
+			return -1
+		case xSeqLess(b.seq, a.seq):
+			return 1
+		}
+		return 0
+	})
+	out = slices.CompactFunc(out, func(a, b xChatPageEvt) bool { return a.seq != "" && a.seq == b.seq })
+	for _, e := range out {
+		for _, o := range xConvEvent(cx, e.evt) {
+			x.c.emitOut(o)
+		}
+	}
+	for _, e := range fresh {
+		x.hold(thread, e)
+	}
+}
+
+// xChatHeldCap bounds a thread's held changes (hold): the oldest go first.
+const xChatHeldCap = 100
+
+// xChatIsChange: a reaction, an edit or a delete, the events that change a message sent before.
+func xChatIsChange(evt types.TwitterEvent) bool {
+	switch evt.(type) {
+	case *types.MessageReactionCreate, *types.MessageReactionDelete, *types.MessageEdit, *types.MessageDelete:
+		return true
+	}
+	return false
+}
+
+// xChatChangeTarget: the message a reaction or an edit names, "" for anything else (or a target
+// that isn't a sequence id: xConvReaction and xConvEdit skip those). A delete is never held: the
+// server keeps it whether it holds the message or not.
+func xChatChangeTarget(evt types.TwitterEvent) string {
+	var t string
+	switch e := evt.(type) {
+	case *types.MessageReactionCreate:
+		t = e.MessageID
+	case *types.MessageReactionDelete:
+		t = e.MessageID
+	case *types.MessageEdit:
+		t = e.MessageData.ID
+	}
+	if !xDigitsRe.MatchString(t) {
+		return ""
+	}
+	return t
+}
+
+// hold keeps a reaction or an edit just sent whose message wasn't fetched here: the server may not
+// hold it yet and then drops the change (an older page, or one the import didn't reach, brings
+// it). emitChanges sends it again after that message. Once one change of a message is held, the
+// later ones are too, so they go again in order. A restart forgets them, and history forgets a
+// thread's at its first message.
+func (x *xChat) hold(thread string, e xChatPageEvt) {
+	t := xChatChangeTarget(e.evt)
+	if t == "" || e.seq == "" {
+		return
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	hs := x.held[thread]
+	_, known := x.msgMeta[thread+"/"+t]
+	if known && !slices.ContainsFunc(hs, func(h xChatPageEvt) bool { return xChatChangeTarget(h.evt) == t }) {
+		return
+	}
+	if slices.ContainsFunc(hs, func(h xChatPageEvt) bool { return h.seq == e.seq }) {
+		return
+	}
+	hs = append(hs, e)
+	if len(hs) > xChatHeldCap {
+		hs = hs[len(hs)-xChatHeldCap:]
+	}
+	x.held[thread] = hs
 }
 
 // catchUpErr reports a catch-up failure; a rate limit also holds the next one back.
@@ -1539,6 +1675,7 @@ func (x *xChat) onEvent(_ context.Context, evt types.TwitterEvent) bool {
 		x.c.emitOut(o)
 	}
 	x.mark(thread, evt)
+	x.hold(thread, xChatPageEvt{seq: id, evt: evt})
 	return true
 }
 
@@ -1671,13 +1808,54 @@ func (x *xChat) history(ctx context.Context, p historyParams) (*HistoryResult, e
 	x.markOwned(thread)
 	// Sent again when asked again (once false): the server's external_id drops repeats.
 	n := x.emitPage(thread, pg.evs, "", before, true, false)
+	if x.holdPage(conv, before, pg) {
+		// Messages on this page wait for keys X hasn't answered for (convPage). The cursor stays
+		// on this page, so the next ask decrypts them again. A failed answer would not keep it:
+		// with no cursor yet the server asks from its oldest message, which this page just moved.
+		return &HistoryResult{Count: n, Cursor: before, HasMore: true}, nil
+	}
 	res := &HistoryResult{Count: n, Cursor: pg.minSeq}
 	res.HasMore = pg.more && pg.minSeq != "" && (before == "" || xSeqLess(pg.minSeq, before))
 	if !res.HasMore {
 		res.Cursor = ""
+		// The chat's first message is in: a held change's message isn't coming on a page.
+		x.mu.Lock()
+		delete(x.held, thread)
+		x.mu.Unlock()
 	}
 	return res, nil
 }
+
+// holdPage says whether the page of conv older than before keeps the cursor on itself: its closed
+// messages are unsettled (convPage), fewer than xChatPace.failTries key refreshes for it went to
+// X unanswered, and fewer than xChatPace.pageWaits asks were held after a failed refresh. A held
+// ask asked X nothing and is no try, but refreshes that keep failing elsewhere (the live path, a
+// send) could hold every ask, so those are capped too. A settled page, or the last try or wait,
+// forgets it.
+func (x *xChat) holdPage(conv, before string, pg *xChatConvPage) bool {
+	k := conv + "/" + before
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if pg.unsettled {
+		n := x.pageTries[k]
+		if pg.waited {
+			n.waits++
+		} else {
+			n.tries++
+		}
+		x.pageTries[k] = n
+		if n.tries < xChatPace.failTries && n.waits < xChatPace.pageWaits {
+			return true
+		}
+		x.c.log.Info().Int("tries", n.tries).Int("waits", n.waits).Msg("x chat page keys still not fetched; its cursor goes on past them")
+	}
+	delete(x.pageTries, k)
+	return false
+}
+
+// xChatPageAsks: the asks of one older page whose keys X didn't answer: key refreshes that went
+// to X (tries) and asks held after a failed one (waits).
+type xChatPageAsks struct{ tries, waits int }
 
 // xChatPageEvt is one converted conversation-page event and its sequence id.
 type xChatPageEvt struct {
@@ -1691,13 +1869,19 @@ type xChatConvPage struct {
 	minSeq string         // the smallest sequence id on the page (the next page's cursor)
 	more   bool           // X has older events
 	closed int            // messages left out: no key for their version, even after one refresh
+	// unsettled: closed messages that never had X's answer to a key refresh: it failed, ran out
+	// of time, or was held after a failed one (waited: X was not asked this time). X answering
+	// without the key settles them.
+	unsettled, waited bool
 }
 
 // convPage fetches one page of a conversation older than before ("" = newest) and decrypts it
 // with the keys we hold, storing the keys the page carries (reference connector/backfill.go
-// fetchXChatPage). A message whose key version we don't hold gets ONE key refresh for the
+// fetchXChatPage, which keeps messages alone: here reactions, edits, deletes and reads come too,
+// as the live path has them, or one made while the socket was down would be lost to gap repair). A message whose key version we don't hold gets ONE key refresh for the
 // whole page (none while a failed or useless one is held, xChatPace.refreshFail), then a
-// second try; what still can't be opened is left out and counted. It never fails the page.
+// second try; what still can't be opened is left out and counted, and called unsettled unless
+// X answered that refresh (or the one holding it back). It never fails the page.
 func (x *xChat) convPage(ctx context.Context, conv, before string, count int) (*xChatConvPage, error) {
 	settings := payload.DefaultGetConversationPageQuerySettings()
 	if count > 0 && count < settings.ConversationEventLimit {
@@ -1759,6 +1943,18 @@ func (x *xChat) convPage(ctx context.Context, conv, before string, count int) (*
 			x.storeKey(ctx, evt)
 			continue
 		}
+		if del := evt.Detail.MessageDeleteEvent; del != nil {
+			if d := xChatDeleteEvt(evt, del); d != nil {
+				slots = append(slots, slot{seq: seq, raw: evt, evt: d})
+			}
+			continue
+		}
+		if rd := evt.Detail.MarkConversationReadEvent; rd != nil {
+			if r := xChatReadEvt(evt, rd); r != nil {
+				slots = append(slots, slot{seq: seq, raw: evt, evt: r})
+			}
+			continue
+		}
 		m, noKey := x.decodeMessage(ctx, conv, evt)
 		if m == nil && !noKey {
 			continue
@@ -1768,11 +1964,16 @@ func (x *xChat) convPage(ctx context.Context, conv, before string, count int) (*
 		}
 		slots = append(slots, slot{seq: seq, raw: evt, evt: m, noKey: noKey})
 	}
+	answered, waited := false, false
 	if missing > 0 && x.lib.GetKeyManager() != nil && ctx.Err() == nil {
-		_, err := x.refreshKeys(ctx, conv)
-		if err != nil && !errors.Is(err, errXChatRefreshHeld) {
+		began, err := x.refreshKeys(ctx, conv)
+		held := errors.Is(err, errXChatRefreshHeld)
+		if err != nil && !held {
 			x.c.log.Info().Str("error", xErrDetail(err)).Msg("x chat key refresh for a page failed")
 		}
+		// Held: by X's answer without a key (refreshOK kept), or by a failed refresh (dropped).
+		answered = (err == nil || held) && x.refreshAnswered(conv, began)
+		waited = held && !answered
 		if err == nil {
 			for i := range slots {
 				if slots[i].noKey {
@@ -1791,12 +1992,30 @@ func (x *xChat) convPage(ctx context.Context, conv, before string, count int) (*
 		}
 	}
 	if out.closed > 0 {
-		if missing > 0 && out.closed == missing && x.lib.GetKeyManager() != nil {
-			x.holdRefresh(conv) // brought nothing: not asked again for a while
+		out.unsettled, out.waited = !answered, waited
+		// Brought nothing: not asked again for a while. Waiting on a failed one asked nothing, and
+		// that hold still counts from the failure.
+		if missing > 0 && out.closed == missing && !waited && x.lib.GetKeyManager() != nil {
+			x.holdRefresh(conv)
 		}
 		x.c.log.Info().Int("closed", out.closed).Msg("x chat page messages left out: no key for their version")
 	}
 	return out, nil
+}
+
+// xChatReadEvt: someone read the chat up to a sequence id, as the processor converts it live
+// (xchat_convert.go convertXChatMarkReadEvent, unexported): read at seen_at_millis, else when the
+// event was made. nil when it names no sequence id.
+func xChatReadEvt(evt *payload.MessageEvent, rd *payload.MarkConversationReadEvent) *types.ConversationRead {
+	if ptr.Val(rd.SeenUntilSequenceId) == "" {
+		return nil
+	}
+	at := ptr.Val(evt.CreatedAtMsec)
+	if rd.SeenAtMillis != nil {
+		at = strconv.FormatInt(*rd.SeenAtMillis, 10)
+	}
+	return &types.ConversationRead{ID: ptr.Val(evt.SequenceId), Time: at, ConversationID: ptr.Val(evt.ConversationId),
+		LastReadEventID: ptr.Val(rd.SeenUntilSequenceId), SenderID: ptr.Val(evt.SenderId)}
 }
 
 // xChatSameConv: the event belongs to conv (an event without one is given it).
@@ -1846,11 +2065,87 @@ func (x *xChat) decodeMessage(ctx context.Context, conv string, evt *payload.Mes
 	if n := twittermeow.ConvertXChatNoticeEntry(evt, entry, kv); n != nil {
 		return n, false
 	}
-	m := entry.Message
-	if m == nil || (m.MessageText == nil && len(m.Attachments) == 0 && !twittermeow.HasForwardedText(m.ForwardedMessage)) {
-		return nil, false
+	if m := entry.Message; m != nil && (m.MessageText != nil || len(m.Attachments) > 0 || twittermeow.HasForwardedText(m.ForwardedMessage)) {
+		return twittermeow.ConvertXChatMessageContentsToMessage(evt, m, kv), false
 	}
-	return twittermeow.ConvertXChatMessageContentsToMessage(evt, m, kv), false
+	if c := xChatEntryChange(evt, entry, kv); c != nil {
+		return c, false
+	}
+	return nil, false
+}
+
+// xChatEntryChange: a reaction added or removed, or an edit, as the processor converts it live
+// (xchat_processor.go:1047-1057, the converters at xchat_convert.go:159-190 and 400-438, which
+// are unexported). The target is the message named, else the event's uuid, else its own
+// sequence id; xConvReaction and xConvEdit skip the last two. nil for anything else.
+func xChatEntryChange(evt *payload.MessageEvent, entry *payload.MessageEntryContents, kv string) types.TwitterEvent {
+	target := func(seq *string) string {
+		for _, s := range []*string{seq, evt.MessageId, evt.SequenceId} {
+			if v := ptr.Val(s); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
+	reaction := func(seq, emoji *string) *types.MessageReaction {
+		return &types.MessageReaction{
+			ID:             ptr.Val(evt.SequenceId),
+			Time:           ptr.Val(evt.CreatedAtMsec),
+			ConversationID: ptr.Val(evt.ConversationId),
+			MessageID:      target(seq),
+			EmojiReaction:  variationselector.FullyQualify(ptr.Val(emoji)),
+			SenderID:       ptr.Val(evt.SenderId),
+		}
+	}
+	switch {
+	case entry.ReactionAdd != nil:
+		return (*types.MessageReactionCreate)(reaction(entry.ReactionAdd.MessageSequenceId, entry.ReactionAdd.Emoji))
+	case entry.ReactionRemove != nil:
+		return (*types.MessageReactionDelete)(reaction(entry.ReactionRemove.MessageSequenceId, entry.ReactionRemove.Emoji))
+	case entry.MessageEdit != nil:
+		ed := entry.MessageEdit
+		md := types.MessageData{
+			ID:                     target(ed.MessageSequenceId),
+			Time:                   ptr.Val(evt.CreatedAtMsec),
+			SenderID:               ptr.Val(evt.SenderId),
+			Text:                   ptr.Val(ed.UpdatedText),
+			ConversationKeyVersion: kv,
+		}
+		if len(ed.Entities) > 0 {
+			// The exported converter turns the entities the same way (convertXChatEntities).
+			md.Entities = twittermeow.ConvertXChatMessageContentsToMessage(evt,
+				&payload.MessageContents{MessageText: ed.UpdatedText, Entities: ed.Entities}, kv).MessageData.Entities
+		}
+		return (*types.MessageEdit)(&types.Message{
+			ID:                     ptr.Val(evt.SequenceId),
+			Time:                   ptr.Val(evt.CreatedAtMsec),
+			SequenceID:             ptr.Val(evt.SequenceId),
+			RequestID:              ptr.Val(evt.MessageId),
+			ConversationID:         ptr.Val(evt.ConversationId),
+			Trusted:                evt.IsTrusted,
+			ConversationKeyVersion: kv,
+			MessageData:            md,
+		})
+	}
+	return nil
+}
+
+// xChatDeleteEvt: messages removed for everyone, as the processor converts them live
+// (xchat_processor.go:714-716, convertXChatMessageDelete at xchat_convert.go:456-472). Not
+// encrypted. nil when it names none.
+func xChatDeleteEvt(evt *payload.MessageEvent, del *payload.MessageDeleteEvent) types.TwitterEvent {
+	if len(del.SequenceIds) == 0 {
+		return nil
+	}
+	d := &types.MessageDelete{
+		ID:             ptr.Val(evt.SequenceId),
+		Time:           ptr.Val(evt.CreatedAtMsec),
+		ConversationID: ptr.Val(evt.ConversationId),
+	}
+	for _, s := range del.SequenceIds {
+		d.Messages = append(d.Messages, types.MessagesDeleted{MessageID: s, MessageCreateEventID: s})
+	}
+	return d
 }
 
 // storeKey keeps a conversation key a page carried, unwrapped with our own key (reference

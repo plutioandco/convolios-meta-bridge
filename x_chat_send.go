@@ -419,12 +419,23 @@ func (x *xChat) refreshKeys(ctx context.Context, conv string) (began time.Time, 
 	delete(x.refreshing, conv)
 	if err != nil {
 		x.refreshFail[conv] = time.Now()
+		delete(x.refreshOK, conv)
 	} else {
 		delete(x.refreshFail, conv)
+		x.refreshOK[conv] = time.Now()
 	}
 	x.mu.Unlock()
 	close(r.done)
 	return r.began, err
+}
+
+// refreshAnswered: X answered the last key refresh of conv, and it ended at or after since (a
+// waiter's refresh can have failed though the waiter got no error).
+func (x *xChat) refreshAnswered(conv string, since time.Time) bool {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	at, ok := x.refreshOK[conv]
+	return ok && !at.Before(since)
 }
 
 // holdRefresh: no key refresh of conv for xChatPace.refreshFail.
