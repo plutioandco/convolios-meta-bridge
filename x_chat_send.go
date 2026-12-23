@@ -29,6 +29,9 @@
 // an unencrypted video or gif] -> [the library's conversation-data call when it holds no
 // conversation token] -> one send POST -> [encrypted, on "not the latest key": the library's
 // one key refresh and one resend, inside SendEncryptedMessage].
+//
+// delete_for_me into a chat with keys (deleteForMe): one DeleteMessageMutation POST, signed with
+// the user's own key, for self only. The other side keeps the message.
 package main
 
 import (
@@ -37,6 +40,7 @@ import (
 	"errors"
 	"image"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -117,8 +121,11 @@ func (x *xChat) send(ctx context.Context, p sendParams) (*SendResult, error) {
 		}
 		opts.Attachments = []*payload.MessageAttachment{att}
 	}
-	// Reply quotes are not sent: X Chat's reply preview needs the replied-to message's uuid and
-	// sender, which a reply_to_id ("x:<sequence id>") does not carry. The text goes alone.
+	if seq := xParseExternalID(p.ReplyToID); xDigitsRe.MatchString(seq) {
+		if opts.ReplyTo = x.replyPreview(thread, seq, p.ReplyText); opts.ReplyTo == nil {
+			x.c.log.Info().Msg("x chat reply target not seen here, sent without the quote")
+		}
+	}
 
 	var resp *response.SendMessageMutationResponse
 	if plain {
@@ -157,7 +164,40 @@ func (x *xChat) send(ctx context.Context, p sendParams) (*SendResult, error) {
 	}
 	x.markOwned(thread)
 	x.c.seen.add("xc:" + seq) // the socket's echo of our own send is not fed again
+	x.rememberMsg(thread, seq, msgID, x.c.accountID)
 	return &SendResult{ExternalID: xExternalID(seq), ThreadID: thread, SentAt: at, Attachment: sent}, nil
+}
+
+// replyPreview: X Chat's reply quote of message seq of thread, named as X's own apps name it (its
+// uuid, sequence id and sender, with the sender's name when known; reference
+// connector/handlematrix.go buildReplyingToPreview) and the words the server sent. nil: a message
+// this helper has not seen (a reply_to_id carries the sequence id only); looking it up would be
+// one more request to X, so the text goes alone, as on LinkedIn.
+func (x *xChat) replyPreview(thread, seq, text string) *payload.ReplyingToPreview {
+	x.mu.Lock()
+	m, ok := x.msgMeta[thread+"/"+seq]
+	x.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	sender, err := strconv.ParseInt(m.sender, 10, 64)
+	if err != nil {
+		return nil
+	}
+	id := m.uuid
+	if id == "" {
+		id = seq // the reference's own fallback
+	}
+	pv := &payload.ReplyingToPreview{ReplyingToMessageId: ptr.Ptr(id), ReplyingToMessageSequenceId: ptr.Ptr(seq), SenderId: &sender}
+	x.c.mu.Lock()
+	if u := x.c.users[m.sender]; u != nil && u.Name != "" {
+		pv.SenderDisplayName = ptr.Ptr(u.Name)
+	}
+	x.c.mu.Unlock()
+	if t := strings.TrimSpace(text); t != "" {
+		pv.MessageText = ptr.Ptr(t)
+	}
+	return pv
 }
 
 // route says how a send into conv goes: plain = false with the conversation key we hold, plain
@@ -518,6 +558,58 @@ func (x *xChat) uploadErr(ctx context.Context, err error) error {
 		return &providerRefusal{reason: "x_restricted", err: errors.New(xErrDetail(err))}
 	}
 	return &notSent{reason: "upload_failed", err: errors.New(xErrDetail(err))}
+}
+
+// deleteForMe deletes one message from the user's own copy of an X Chat conversation, signed with
+// the user's key as X's app signs it. Never for everyone: DeleteForAll stays false (x_never_test.go
+// holds the call to its line). check = take the action from the budget here.
+func (x *xChat) deleteForMe(ctx context.Context, thread, id string, check bool) error {
+	if x.keyless() {
+		return &notSent{reason: "x_encrypted_needs_passcode", err: errors.New("encrypted conversation and no X Chat keys")}
+	}
+	if x.lib == nil || x.c.stopping.Load() {
+		return &notSent{reason: "not_connected", err: errors.New("x chat is not running")}
+	}
+	// The library signs with the user's own key, which it reads through the key manager.
+	if x.lib.GetKeyManager() == nil {
+		return &notSent{reason: "x_encrypted_needs_passcode", err: errors.New("no key manager")}
+	}
+	if check && x.c.sg != nil {
+		if err := x.c.sg.CheckAction(); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, xSendPace.deleteBudget)
+	defer cancel()
+	conv := xchatConvID(thread)
+	_, err := xBounded(x.c.libLog.WithContext(ctx), func(c context.Context) (struct{}, error) {
+		return struct{}{}, x.lib.DeleteXChatMessage(c, twittermeow.DeleteXChatMessageOpts{ConversationID: conv, SequenceIDs: []string{id}, DeleteForAll: false})
+	})
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return errors.New("x chat delete timed out")
+	}
+	switch kind, _, until := xClassify(err, time.Now()); kind {
+	case xErrRateLimited:
+		return &limitError{kind: ErrProviderRateLimited, retryAfter: max(time.Until(until), time.Second)}
+	case xErrToken:
+		x.status(&AccountStatus{State: StateNeedsUser, Reason: "token_invalidated"})
+		return &notSent{reason: "not_connected", err: errors.New("x session ended")}
+	case xErrLocked, xErrSuspended, xErrNotActive:
+		x.status(xRestricted(err))
+		if x.c.sg != nil {
+			x.c.sg.RecordRefusal()
+		}
+		return &providerRefusal{reason: "x_restricted", err: errors.New(xErrDetail(err))}
+	}
+	if s := xHTTPStatus(err); s >= 400 && s < 500 && s != 408 {
+		// Not counted as a refusal, as on legacy (legDeleteFailed).
+		return &providerRefusal{reason: "x_refused", err: errors.New("x chat delete: " + xErrDetail(err))}
+	}
+	// No answer, X busy, or X's own error in the answer: the parent asks again later.
+	return errors.New("x chat delete: " + xErrDetail(err))
 }
 
 // sendErr maps a failed send. A failure X answered with (a refusal, a rate limit, a dead

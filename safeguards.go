@@ -169,8 +169,8 @@ var limitsByChannel = map[string]ChannelLimits{
 	},
 	// X (CONTRACT.md §7): cookie sessions, automation-sensitive like LinkedIn, so the same
 	// slow numbers. Reads 3 then one per 3 s also gate the first import and fetch_history
-	// pages on top of their own 2-6 s gaps. Actions stay for parity (X reactions, edits and
-	// unsends are refused in v1).
+	// pages on top of their own 2-6 s gaps. Actions are X's delete for you only (reactions,
+	// edits and unsends are refused in v1).
 	"x": {
 		SendBurst: 3, SendEvery: 5 * time.Second, SendPerMinuteHard: 10,
 		QueuedSpacing:   30 * time.Second,
@@ -431,7 +431,7 @@ func (s *Safeguards) RecordRefusal() {
 
 // CheckRead admits one background read (avatar, profile, history page,
 // media re-request). Returns how long to wait when over budget.
-// CheckAction admits one reaction, edit or unsend: the same pauses and spacing as
+// CheckAction admits one reaction, edit, unsend or delete for you: the same pauses and spacing as
 // sends, plus its own hourly and daily budget.
 func (s *Safeguards) CheckAction() error {
 	s.mu.Lock()

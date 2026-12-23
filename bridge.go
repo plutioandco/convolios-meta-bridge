@@ -217,6 +217,14 @@ type unsendParams struct {
 	ExternalID string `json:"external_id"`
 }
 
+// ForMeDeleter is a connector that can delete a message from the user's own copy of a chat only,
+// sent or received, the other side keeping theirs: X, as X's "Delete for you" does (delete_for_me).
+type ForMeDeleter interface {
+	DeleteForMe(ctx context.Context, p unsendParams) error
+}
+
+var errDeleteUnsupported = &providerRefusal{reason: "delete_unsupported", err: errors.New("this channel can't delete a message for you only")}
+
 type viewingParams struct {
 	AccountID string `json:"account_id"`
 	ThreadID  string `json:"thread_id"`
@@ -651,6 +659,17 @@ func (b *Bridge) Edit(ctx context.Context, p editParams) (any, *rpcErr) {
 
 func (b *Bridge) Unsend(ctx context.Context, p unsendParams) (any, *rpcErr) {
 	return b.guarded(p.AccountID, actionCheck, func(c Connector) error { return c.Unsend(ctx, p) })
+}
+
+// DeleteForMe counts as an action too, taken by the connector once the call can go out (as a mute).
+func (b *Bridge) DeleteForMe(ctx context.Context, p unsendParams) (any, *rpcErr) {
+	return b.call(p.AccountID, func(c Connector) error {
+		d, ok := c.(ForMeDeleter)
+		if !ok {
+			return errDeleteUnsupported
+		}
+		return d.DeleteForMe(ctx, p)
+	})
 }
 
 func (b *Bridge) SetViewing(ctx context.Context, p viewingParams) (any, *rpcErr) {

@@ -86,6 +86,9 @@ type Party struct {
 	AltHandle string `json:"alt_handle,omitempty"`
 	Name      string `json:"name,omitempty"`
 	Username  string `json:"username,omitempty"`
+	// AvatarURL (X): their profile picture link, as the contact event gives it, so the
+	// message that brings someone new brings their picture too.
+	AvatarURL string `json:"avatar_url,omitempty"`
 }
 
 type Attachment struct {

@@ -318,6 +318,73 @@
       }
     }
   },
+  "delete_for_me.error.provider_rate_limited": {
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "delete_for_me",
+      "params": {
+        "account_id": "1500000000000000001",
+        "external_id": "x:1800000000000000999",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32010,
+        "data": {
+          "reason": "provider_rate_limited",
+          "retry_after_ms": "<ms>"
+        },
+        "message": "provider_rate_limited (retry in <d>)"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "delete_for_me.error.x_refused": {
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "delete_for_me",
+      "params": {
+        "account_id": "1500000000000000001",
+        "external_id": "x:1800000000000000999",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "error": {
+        "code": -32011,
+        "data": {
+          "reason": "x_refused",
+          "retryable": false
+        },
+        "message": "x_refused: x delete: x_error_34"
+      },
+      "id": 1,
+      "jsonrpc": "2.0"
+    }
+  },
+  "delete_for_me.legacy": {
+    "request": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "method": "delete_for_me",
+      "params": {
+        "account_id": "1500000000000000001",
+        "external_id": "x:1800000000000000999",
+        "thread_id": "900000000000000002-1500000000000000001"
+      }
+    },
+    "response": {
+      "id": 1,
+      "jsonrpc": "2.0",
+      "result": {
+        "ok": true
+      }
+    }
+  },
   "download_media.legacy": {
     "request": {
       "id": 1,

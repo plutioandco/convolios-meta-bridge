@@ -18,6 +18,7 @@ import (
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/payload"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/response"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/types"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/methods"
 )
 
 // ─── helpers ───────────────────────────────────────────────────────────────
@@ -789,6 +790,119 @@ func TestXLegacyFeed(t *testing.T) {
 		}
 		if ms := rec.msgs(); len(ms) != 1 || ms[0].ThreadID != undescribed {
 			t.Fatalf("messages %+v", ms)
+		}
+	})
+}
+
+// ─── read state: how far the account has read each conversation on X ───────
+
+// xtAfter: in order, every "m <id>" of ids comes before the last entry that is want.
+func xtAfter(t *testing.T, order []string, want string, ids ...string) {
+	t.Helper()
+	last := -1
+	for i := len(order) - 1; i >= 0; i-- {
+		if order[i] == want {
+			last = i
+			break
+		}
+	}
+	if last < 0 {
+		t.Fatalf("no %q in %v", want, order)
+	}
+	for _, id := range ids {
+		if i := slices.Index(order, "m x:"+id); i < 0 || i > last {
+			t.Fatalf("message %s is not before %q: %v", id, want, order)
+		}
+	}
+}
+
+func TestXLegacyReadState(t *testing.T) {
+	readThread := "r " + xtThread + " x:" + xtID(101) + " read_self"
+	readGroup := "r " + xtGroup + " x:" + xtID(98) + " read_self"
+	t.Run("the first import: each conversation's read goes after its messages", func(t *testing.T) {
+		leg := xtImportLeg(t)
+		leg.initial = func(context.Context) (*response.InboxInitialStateResponse, error) {
+			d := xtInbox(t)
+			d.Conversations[xtOneToOne].LastReadEventID = xtID(101)             // the conversation's own
+			d.Conversations[xtGroup].Participants[0].LastReadEventID = xtID(98) // the account's entry
+			d.Conversations[xtHidden].LastReadEventID = xtID(103)               // a group we are not in
+			return &response.InboxInitialStateResponse{InboxInitialState: d}, nil
+		}
+		b, _, rec, _ := xtLegacyConn(t, leg, xtLegOpts{})
+		xtBegin(t, b, false)
+		xtWait(t, "backfill complete", func() bool { return rec.completes() > 0 })
+		order := rec.readOrder()
+		// The conversation pages come after the inbox page: the read goes again after each.
+		xtAfter(t, order, readThread, xtID(101), xtID(99))
+		xtAfter(t, order, readGroup, xtID(102), xtID(98))
+		for _, r := range rec.receipts() {
+			switch r.ThreadID {
+			case xtThread:
+				up := methods.ParseSnowflake(xtID(101))
+				if r.From.Handle != xtSelf || r.ReadUpTo == nil || !r.ReadUpTo.Equal(up) || !r.At.Equal(up) {
+					t.Fatalf("1:1 read %+v", r)
+				}
+			case xtGroup:
+				if r.ReadUpTo == nil || !r.ReadUpTo.Equal(methods.ParseSnowflake(xtID(98))) {
+					t.Fatalf("group read %+v", r)
+				}
+			default:
+				t.Fatalf("a read for %s, which said none or is not ours: %v", r.ThreadID, order)
+			}
+		}
+	})
+	t.Run("kept: newest wins, a page that says less or nothing keeps it", func(t *testing.T) {
+		_, c, rec, _ := xtLegacyConn(t, &xtLeg{}, xtLegOpts{})
+		read := func() string {
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			return c.convs[xtThread].Read
+		}
+		d := xtInbox(t)
+		d.Conversations[xtOneToOne].LastReadEventID = xtID(101)
+		c.keepInbox(d)
+		older := xtInbox(t)
+		older.Conversations[xtOneToOne].LastReadEventID = xtID(90)
+		c.keepInbox(older)
+		c.keepInbox(xtInbox(t))
+		if got := read(); got != xtID(101) {
+			t.Fatalf("kept %q, want %s", got, xtID(101))
+		}
+		// Read on X's app while connected (a poll's conversation_read): sent, and kept.
+		c.feed(&types.ConversationRead{ID: xtID(150), Time: xtOldMs, ConversationID: xtOneToOne, LastReadEventID: xtID(149)}, false, true)
+		if got := read(); got != xtID(149) {
+			t.Fatalf("after our read on X: %q", got)
+		}
+		// The other person's read is theirs: sent as read, not kept.
+		c.feed(&types.ConversationRead{ID: xtID(151), Time: xtOldMs, ConversationID: xtOneToOne, LastReadEventID: xtID(149), SenderID: xtOther}, false, true)
+		if got := read(); got != xtID(149) {
+			t.Fatalf("after their read: %q", got)
+		}
+		rs := rec.receipts()
+		if len(rs) != 2 || rs[0].Type != "read_self" || rs[1].Type != "read" || rs[1].From.Handle != xtOther {
+			t.Fatalf("receipts %+v", rs)
+		}
+		// A history page of the 1:1 that says no read: the kept one goes after it.
+		c.deliver(xtPage(xtEntry(t, xtID(140), xtOneToOne, xtOther, xtOldMs)).ConversationTimeline, xtThread, "", true, false)
+		if o := rec.readOrder(); o[len(o)-1] != "r "+xtThread+" x:"+xtID(149)+" read_self" || o[len(o)-2] != "m x:"+xtID(140) {
+			t.Fatalf("order %v", o)
+		}
+	})
+	t.Run("only the asked conversation; a live page alone sends none", func(t *testing.T) {
+		_, c, rec, _ := xtLegacyConn(t, &xtLeg{}, xtLegOpts{})
+		d := xtInbox(t)
+		d.Conversations[xtOneToOne].LastReadEventID = xtID(101)
+		d.Conversations[xtGroup].LastReadEventID = xtID(102)
+		c.keepInbox(d)
+		page := &response.TwitterInboxData{Entries: []types.RawTwitterEvent{
+			xtEntry(t, xtID(99), xtOneToOne, xtOther, xtOldMs), xtEntry(t, xtID(98), xtGroup, xtOther, xtOldMs)}}
+		c.deliver(page, xtThread, "", true, false)
+		if rs := rec.receipts(); len(rs) != 1 || rs[0].ThreadID != xtThread {
+			t.Fatalf("receipts %+v", rs)
+		}
+		c.deliver(page, "", "", false, false) // live: no conversations on the page, no reads
+		if rs := rec.receipts(); len(rs) != 1 {
+			t.Fatalf("a live page without conversations sent reads: %+v", rs)
 		}
 	})
 }

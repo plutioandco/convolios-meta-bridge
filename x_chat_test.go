@@ -46,6 +46,7 @@ type xcLib struct {
 	send    func(context.Context, twittermeow.SendEncryptedMessageOpts) (*response.SendMessageMutationResponse, error)
 	plain   func(context.Context, twittermeow.SendEncryptedMessageOpts) (*response.SendMessageMutationResponse, error)
 	accept  func(ctx context.Context, conv, other string) (*payload.MessageEvent, error)
+	del     func(context.Context, twittermeow.DeleteXChatMessageOpts) error
 }
 
 var _ xChatLib = (*xcLib)(nil)
@@ -155,6 +156,14 @@ func (l *xcLib) AcceptMessageRequest(ctx context.Context, conv, other string) (*
 		return nil, errXcNoNetwork
 	}
 	return l.accept(ctx, conv, other)
+}
+
+func (l *xcLib) DeleteXChatMessage(ctx context.Context, o twittermeow.DeleteXChatMessageOpts) error {
+	l.note("delete:" + o.ConversationID + "|" + strings.Join(o.SequenceIDs, ","))
+	if l.del == nil {
+		return errXcNoNetwork
+	}
+	return l.del(ctx, o)
 }
 
 func (l *xcLib) UploadXChatMedia(_ context.Context, conv, _ string, _ []byte, _ time.Duration) (*twittermeow.XChatMediaUploadResult, error) {
@@ -1163,5 +1172,42 @@ func TestXChatHandsTheLibraryNoAnswerText(t *testing.T) {
 func TestXChatDownloadTimeoutDefault(t *testing.T) {
 	if d := xChatPace.downloadTimeout; d <= 0 || d > 110*time.Second {
 		t.Fatalf("downloadTimeout %v", d)
+	}
+}
+
+// X Chat pages carry no reads: the account's own newest (the inbox's, before the import's pages)
+// goes again after a page's messages, so what it covers is read here. Someone else's read is not
+// the account's; a page with nothing new sends none.
+func TestXChatReadAfterPage(t *testing.T) {
+	_, rec, fx, _, _ := xcConn(t, false)
+	conv := xchatConvID(xtThread)
+	read := func(id, upTo, sender string) *types.ConversationRead {
+		return &types.ConversationRead{ID: id, Time: xtSentMs, ConversationID: conv, LastReadEventID: upTo, SenderID: sender}
+	}
+	fx.onEvent(context.Background(), read("810", "805", xtSelf))
+	fx.onEvent(context.Background(), read("811", "806", xtOther))
+	if o := rec.readOrder(); !slices.Equal(o, []string{"r " + xtThread + " x:805 read_self", "r " + xtThread + " x:806 read"}) {
+		t.Fatalf("the inbox's reads: %v", o)
+	}
+	page := []xChatPageEvt{{"804", xcMsg("804", conv, xtOther)}, {"805", xcMsg("805", conv, xtOther)}}
+	if n := fx.emitPage(xtThread, page, "", "", true, true); n != 2 {
+		t.Fatalf("%d messages", n)
+	}
+	want := []string{"m x:804", "m x:805", "r " + xtThread + " x:805 read_self"}
+	if o := rec.readOrder(); !slices.Equal(o[2:], want) {
+		t.Fatalf("after the page: %v", o)
+	}
+	if r := rec.receipts()[2]; r.ReadUpTo == nil || !r.ReadUpTo.Equal(time.UnixMilli(1766000000000)) || r.From.Handle != xtSelf {
+		t.Fatalf("read %+v", r)
+	}
+	if n := fx.emitPage(xtThread, page, "", "", true, true); n != 0 || len(rec.receipts()) != 3 {
+		t.Fatalf("a page with nothing new: %d messages, receipts %v", n, rec.readOrder())
+	}
+	// A newer read of ours replaces it; an older one (a late event) does not.
+	fx.onEvent(context.Background(), read("812", "807", xtSelf))
+	fx.onEvent(context.Background(), read("809", "803", ""))
+	fx.emitPage(xtThread, []xChatPageEvt{{"802", xcMsg("802", conv, xtOther)}}, "", "", true, true)
+	if o := rec.readOrder(); o[len(o)-1] != "r "+xtThread+" x:807 read_self" || o[len(o)-2] != "m x:802" {
+		t.Fatalf("after a newer read: %v", o)
 	}
 }

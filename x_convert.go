@@ -53,9 +53,9 @@ const xConvServiceAccount = "1928879631526141952"
 
 // xConvEvent turns one library event into ours. Types we don't turn into anything return nil:
 //   - legacy: ConversationCreate, ConversationDelete, ConversationJoin, ParticipantsJoin,
-//     ParticipantsLeave, ConversationAvatarUpdate, ConversationMetadataUpdate, ConversationRead,
-//     TrustConversation, EndAVBroadcast, PollingError (connector work: portals, members, read
-//     state, trust, errors; CONTRACT §3 has no event for them).
+//     ParticipantsLeave, ConversationAvatarUpdate, ConversationMetadataUpdate,
+//     TrustConversation, EndAVBroadcast, PollingError (connector work: portals, members,
+//     trust, errors; CONTRACT §3 has no event for them).
 //   - X Chat: XChatKeyChange (key handling), XChatMessageFailure (the send path),
 //     XChatGroupAdminChange, XChatConversationMuteChange / ArchiveChange, XChatPinnedConversations,
 //     XChatConversationTTLChange, XChatTyping.
@@ -112,6 +112,10 @@ func xConvEvent(c xConvCtx, evt types.TwitterEvent) []xConvOut {
 	case *types.ConversationNameUpdate:
 		if s, ok := xConvGroupName(c, e); ok {
 			return []xConvOut{{EvChatState, s}}
+		}
+	case *types.ConversationRead:
+		if r, ok := xConvRead(c, e); ok {
+			return []xConvOut{{EvReceipt, r}}
 		}
 	case *types.XChatUnsupportedMessage:
 		if m, ok := xConvUnsupported(c, e); ok {
@@ -434,6 +438,53 @@ func xConvReaction(c xConvCtx, r *types.MessageReaction, removed bool) (*Reactio
 	}, true
 }
 
+// xConvRead: someone read a chat up to a message (legacy conversation_read; X Chat's
+// MarkConversationReadEvent, xchat_convert.go convertXChatMarkReadEvent). No sender is ours, as
+// the reference reads it (connector/handletwit.go:40). Ours is read_self: what it covers is read
+// here too (read on X's app or site, or before the import). Anyone else's is read. Up to: the
+// message's own time when its id is a snowflake (legacy), never past when it was read; X Chat's
+// sequence ids are no times, so there it is when it was read. Nothing ever goes back to X
+// (ANTI_BAN T4): this only listens.
+func xConvRead(c xConvCtx, r *types.ConversationRead) (*Receipt, bool) {
+	if c.Self == "" || r == nil {
+		return nil, false
+	}
+	thread := xThreadID(r.ConversationID)
+	if !xDigitsRe.MatchString(r.LastReadEventID) || !xValidThread(thread) {
+		return nil, false
+	}
+	sender := r.SenderID
+	if sender == "" {
+		sender = c.Self
+	}
+	if !xDigitsRe.MatchString(sender) || (!xIsGroup(thread) && !xConvInDM(c, thread, sender)) {
+		return nil, false
+	}
+	at := xConvTime(c, r.ID, r.Time)
+	upTo := xConvTime(c, r.LastReadEventID)
+	if upTo.IsZero() || (!at.IsZero() && at.Before(upTo)) {
+		upTo = at
+	}
+	if upTo.IsZero() {
+		return nil, false
+	}
+	if at.IsZero() {
+		at = upTo
+	}
+	typ := "read"
+	if sender == c.Self {
+		typ = "read_self"
+	}
+	return &Receipt{
+		ThreadID:    thread,
+		ExternalIDs: []string{xExternalID(r.LastReadEventID)},
+		Type:        typ,
+		From:        xConvParty(c, sender),
+		At:          at,
+		ReadUpTo:    &upTo,
+	}, true
+}
+
 // xConvDeletes: one MessageDelete per message removed (handletwit.go:457-475). X removes a
 // message for everyone.
 func xConvDeletes(c xConvCtx, d *types.MessageDelete) []MessageDelete {
@@ -558,12 +609,16 @@ func xConvAvatar(s string) string {
 	return u
 }
 
-// xConvParty: a user id -> Party (handle = the numeric id).
+// xConvParty: a user id -> Party (handle = the numeric id), with their picture link as
+// xConvContact gives it (not ours: the account's own comes with the sign-in).
 func xConvParty(c xConvCtx, id string) Party {
 	p := Party{Handle: id}
 	if u := c.Users[id]; u != nil {
 		p.Name = strings.TrimSpace(u.Name)
 		p.Username = strings.TrimPrefix(strings.TrimSpace(u.ScreenName), "@")
+		if ci, ok := xConvContact(id, u); ok && id != c.Self {
+			p.AvatarURL = ci.AvatarURL
+		}
 	}
 	return p
 }

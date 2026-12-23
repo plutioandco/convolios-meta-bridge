@@ -4,9 +4,11 @@ package main
 // what the user did in our app (docs/ANTI_BAN.md, X, T4). Those library calls are not in the code
 // at all; this keeps them out, the ones behind an interface seam too.
 //
-// Two exceptions, held to their exact lines (xNeverBut): accepting a message request, which
-// happens only as part of the user's own reply into that request, and X Chat's unencrypted send,
-// which goes only into a chat X's own data shows no key for (x_chat_send.go route).
+// Three exceptions, held to their exact lines (xNeverBut): accepting a message request, which
+// happens only as part of the user's own reply into that request; X Chat's unencrypted send,
+// which goes only into a chat X's own data shows no key for (x_chat_send.go route); and the
+// user's own Delete of a message, for them only as X's "Delete for you" is (delete_for_me), never
+// for everyone.
 
 import (
 	"os"
@@ -31,7 +33,7 @@ var xNeverNames = regexp.MustCompile(`\b(` + strings.Join([]string{
 	"MarkConversationRead", "SendXChatReadReceipt", "SendXChatMarkConversationUnread",
 	"SendTypingNotification", "SendXChatTypingNotification", "SetActiveConversation",
 	// messages: no reaction, edit or unsend in v1, never a hand-made copy on X Chat, and an
-	// unencrypted one only from its one place (xNeverBut)
+	// unencrypted one or a delete for you only from its one place (xNeverBut)
 	"React", "SendXChatReaction", "SendEncryptedEdit", "DeleteMessageForMe", "DeleteXChatMessage",
 	"SendUnencryptedMessage", "SendRawEncryptedMessage", "SendXChatPayload",
 }, "|") + `)\b`)
@@ -42,17 +44,23 @@ var xNeverOwn = map[string]bool{
 	"func (c *xConn) Logout(context.Context) error {":             true,
 }
 
-// The one account change the helper makes: the accept that the user's own reply into a message
-// request needs (x_legacy_send.go legAccept, x_chat_send.go accept). And the one unencrypted
-// X Chat send (x_chat_send.go send, after route). Allowed as these exact lines only, each in its
-// file and each there exactly once: a seam and its single call.
+// The account changes the helper makes: the accept that the user's own reply into a message
+// request needs (x_legacy_send.go legAccept, x_chat_send.go accept), and the user's own delete
+// for them only (x_legacy_send.go DeleteForMe, x_chat_send.go deleteForMe: DeleteForAll false is
+// part of the line). And the one unencrypted X Chat send (x_chat_send.go send, after route).
+// Allowed as these exact lines only, each in its file and each there exactly once: a seam and its
+// single call.
 var xNeverBut = map[string]string{
-	"AcceptConversation(ctx context.Context, conversationID string) error":                                                               "x_legacy.go",
-	"return struct{}{}, c.leg.AcceptConversation(ctx, conv)":                                                                             "x_legacy_send.go",
-	"AcceptMessageRequest(ctx context.Context, conv, otherUserID string) (*payload.MessageEvent, error)":                                 "x_chat.go",
-	"return x.lib.AcceptMessageRequest(c, conv, other)":                                                                                  "x_chat_send.go",
-	"SendUnencryptedMessage(ctx context.Context, o twittermeow.SendEncryptedMessageOpts) (*response.SendMessageMutationResponse, error)": "x_chat.go",
-	"return x.lib.SendUnencryptedMessage(c, opts)":                                                                                       "x_chat_send.go",
+	"AcceptConversation(ctx context.Context, conversationID string) error":                                                                                     "x_legacy.go",
+	"return struct{}{}, c.leg.AcceptConversation(ctx, conv)":                                                                                                   "x_legacy_send.go",
+	"AcceptMessageRequest(ctx context.Context, conv, otherUserID string) (*payload.MessageEvent, error)":                                                       "x_chat.go",
+	"return x.lib.AcceptMessageRequest(c, conv, other)":                                                                                                        "x_chat_send.go",
+	"SendUnencryptedMessage(ctx context.Context, o twittermeow.SendEncryptedMessageOpts) (*response.SendMessageMutationResponse, error)":                       "x_chat.go",
+	"return x.lib.SendUnencryptedMessage(c, opts)":                                                                                                             "x_chat_send.go",
+	"DeleteMessageForMe(ctx context.Context, variables *payload.DMMessageDeleteMutationVariables) (*response.DMMessageDeleteMutationResponse, error)":          "x_legacy.go",
+	"return c.leg.DeleteMessageForMe(ctx, &payload.DMMessageDeleteMutationVariables{MessageID: id})":                                                           "x_legacy_send.go",
+	"DeleteXChatMessage(ctx context.Context, opts twittermeow.DeleteXChatMessageOpts) error":                                                                   "x_chat.go",
+	"return struct{}{}, x.lib.DeleteXChatMessage(c, twittermeow.DeleteXChatMessageOpts{ConversationID: conv, SequenceIDs: []string{id}, DeleteForAll: false})": "x_chat_send.go",
 }
 
 var xNeverComment = regexp.MustCompile(`(^|[^:"])//.*$`)
@@ -124,6 +132,10 @@ func TestXNeverChangesTheAccount(t *testing.T) {
 		"\treturn x.lib.AcceptMessageRequest(c, conv, user)\n",
 		"\t_, _ = x.lib.SendUnencryptedMessage(c, opts)\n",
 		"\treturn x.lib.SendUnencryptedMessage(ctx, o)\n",
+		"\treturn struct{}{}, x.lib.DeleteXChatMessage(c, twittermeow.DeleteXChatMessageOpts{ConversationID: conv, SequenceIDs: []string{id}, DeleteForAll: true})\n",
+		"\treturn struct{}{}, x.lib.DeleteXChatMessage(c, twittermeow.DeleteXChatMessageOpts{ConversationID: conv, SequenceIDs: []string{id}})\n",
+		"\treturn c.leg.DeleteMessageForMe(ctx, &payload.DMMessageDeleteMutationVariables{MessageID: other})\n",
+		"\t_, _ = c.leg.DeleteMessageForMe(ctx, v)\n",
 	} {
 		for _, file := range []string{"x_legacy_send.go", "x_chat_send.go"} {
 			if got := xNeverScan(file, src, map[string]int{}); len(got) != 1 {

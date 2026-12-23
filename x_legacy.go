@@ -10,6 +10,7 @@ import (
 	"maps"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +34,8 @@ type xLegacy interface {
 	UploadMedia(ctx context.Context, q *payload.UploadMediaQuery, data []byte) (*response.FinalizedUploadMediaResponse, error)
 	// Only from Send, for the message request the user's own reply goes into (legAccept).
 	AcceptConversation(ctx context.Context, conversationID string) error
+	// Only from DeleteForMe: the user's own "Delete for you" of a message in a chat without keys.
+	DeleteMessageForMe(ctx context.Context, variables *payload.DMMessageDeleteMutationVariables) (*response.DMMessageDeleteMutationResponse, error)
 }
 
 var newXLegacy = func(c *twittermeow.Client) xLegacy { return c }
@@ -87,6 +90,8 @@ type xConvInfo struct {
 	Trusted bool      // false = message request
 	Member  bool      // we are in it (1:1: we are one side; group: listed, or no list given)
 	Last    time.Time // the inbox's sort timestamp, or our last send (local new_chat)
+	Members []string  // a group's member ids as X last listed them (inbox or X Chat); nil = never listed
+	Read    string    // how far the account has read it on X: the newest last read event id said ("" = never)
 }
 
 // xSeen is a bounded set of event ids already fed (oldest dropped first).
@@ -668,19 +673,66 @@ func (c *xConn) keepInbox(d *response.TwitterInboxData) {
 		if !xValidThread(thread) {
 			continue
 		}
+		old := c.convs[thread]
 		info := &xConvInfo{ID: id, Name: cv.Name, Trusted: cv.Trusted, Member: true, Last: methods.ParseMsecTimestamp(cv.SortTimestamp)}
 		if xIsGroup(thread) {
 			if len(cv.Participants) > 0 {
 				info.Member = slices.ContainsFunc(cv.Participants, func(p types.Participant) bool { return p.UserID == c.accountID })
+				info.Members = xMemberIDs(cv.Participants, func(p types.Participant) string { return p.UserID })
+			} else if old != nil {
+				info.Members = old.Members // no list on this page: the last one stands
 			}
 		} else {
 			info.Member = xOtherParty(thread, c.accountID) != ""
 		}
-		if old := c.convs[thread]; old != nil && old.Last.After(info.Last) {
+		if old != nil && old.Last.After(info.Last) {
 			info.Last = old.Last
 		}
+		info.Read = xNewerRead(old, xOwnRead(cv, c.accountID))
 		c.convs[thread] = info
 	}
+}
+
+// xMemberIDs is a member list's user ids, each once, in the order given; never nil.
+func xMemberIDs[T any](list []T, id func(T) string) []string {
+	ids := make([]string, 0, len(list))
+	for _, m := range list {
+		if v := id(m); xDigitsRe.MatchString(v) && !slices.Contains(ids, v) {
+			ids = append(ids, v)
+		}
+	}
+	return ids
+}
+
+// GroupMembers lists an X group's members for the "@" picker, from what the inbox and X Chat
+// last listed (keepInbox, xChat.learn): nothing is asked of X. Each token is the member's user
+// id, the one their messages come from; the username is what goes after "@". A group not
+// listed yet answers no members (the server offers who wrote there); a group we left answers
+// left; a 1:1 answers nil (bridge.go: none).
+func (c *xConn) GroupMembers(_ context.Context, thread string) (*GroupMembers, error) {
+	thread = xThreadID(thread)
+	if !xIsGroup(thread) {
+		return nil, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	info := c.convs[thread]
+	if info == nil {
+		return &GroupMembers{Members: []Mention{}}, nil
+	}
+	if !info.Member {
+		return &GroupMembers{Members: []Mention{}, Left: true}, nil
+	}
+	members := make([]Mention, 0, len(info.Members))
+	for _, id := range info.Members {
+		m := Mention{Token: id, Handle: id, Self: id == c.accountID}
+		if u := c.users[id]; u != nil {
+			m.Name = strings.TrimSpace(u.Name)
+			m.Username = strings.TrimPrefix(strings.TrimSpace(u.ScreenName), "@")
+		}
+		members = append(members, m)
+	}
+	return &GroupMembers{Members: members}, nil
 }
 
 // xInboxConvID is X's id for an inbox conversation: its own field, else the map key.
@@ -740,8 +792,10 @@ func (c *xConn) announceInbox(d *response.TwitterInboxData) {
 	}
 }
 
-// deliver feeds a page's entries, oldest first. only = one thread ("" = all); before = only
-// entries older than this id ("" = all). It returns how many messages went out.
+// deliver feeds a page's entries, oldest first, then how far the account has read each of the
+// page's conversations (after the messages it covers: the server marks only what it holds).
+// only = one thread ("" = all); before = only entries older than this id ("" = all). It
+// returns how many messages went out.
 func (c *xConn) deliver(d *response.TwitterInboxData, only, before string, history, dedupe bool) int {
 	if d == nil {
 		return 0
@@ -770,7 +824,65 @@ func (c *xConn) deliver(d *response.TwitterInboxData, only, before string, histo
 	for _, e := range list {
 		n += c.feed(e.evt, history, dedupe)
 	}
+	// The page's conversations, and on a history page the ones its messages are in: what the
+	// inbox keeps of them (keepInbox, which runs first; a conversation's page may not say it).
+	threads := map[string]bool{}
+	for key, cv := range d.Conversations {
+		if cv != nil {
+			threads[xThreadID(xInboxConvID(key, cv))] = true
+		}
+	}
+	if history {
+		for _, e := range list {
+			_, conv := xEvtRef(e.evt)
+			threads[xThreadID(conv)] = true
+		}
+	}
+	for _, thread := range slices.Sorted(maps.Keys(threads)) {
+		if r := c.ownRead(thread); r != nil && (only == "" || thread == only) {
+			c.feed(r, history, false)
+		}
+	}
 	return n
+}
+
+// ownRead: how far the account has read a conversation on X, as a read event (legacy pages carry
+// no conversation_read entries for reads made before them: read on X's app, or before the
+// import). Recent history without it would stay unread here (deviceItems.ts). nil = not said.
+func (c *xConn) ownRead(thread string) *types.ConversationRead {
+	c.mu.Lock()
+	info := c.convs[thread]
+	c.mu.Unlock()
+	if info == nil || info.Read == "" {
+		return nil
+	}
+	return &types.ConversationRead{ConversationID: info.ID, LastReadEventID: info.Read, SenderID: c.accountID}
+}
+
+// xOwnRead: the account's last read event id in an inbox conversation (the conversation's own, as
+// the reference reads it, connector/chatsync.go:825; else the account's participant entry).
+func xOwnRead(cv *types.Conversation, self string) string {
+	if cv.LastReadEventID != "" {
+		return cv.LastReadEventID
+	}
+	for _, p := range cv.Participants {
+		if p.UserID == self {
+			return p.LastReadEventID
+		}
+	}
+	return ""
+}
+
+// xNewerRead: the newer of what is kept and what a page says (X never moves a read back; a page
+// that says nothing keeps it).
+func xNewerRead(old *xConvInfo, read string) string {
+	if old != nil && old.Read != "" && (!xDigitsRe.MatchString(read) || methods.CompareSnowflake(old.Read, read) > 0) {
+		return old.Read
+	}
+	if !xDigitsRe.MatchString(read) {
+		return ""
+	}
+	return read
 }
 
 // feed converts and sends one library event; it returns how many messages went out.
@@ -792,6 +904,18 @@ func (c *xConn) feed(evt types.TwitterEvent, history, dedupe bool) int {
 		}
 		c.mu.Unlock()
 		return 0
+	case *types.ConversationRead:
+		if e.SenderID == "" || e.SenderID == c.accountID {
+			c.mu.Lock()
+			if info := c.convs[thread]; info != nil {
+				if read := xNewerRead(info, e.LastReadEventID); read != info.Read {
+					n := *info // copy on write
+					n.Read = read
+					c.convs[thread] = &n
+				}
+			}
+			c.mu.Unlock()
+		}
 	case *types.Message:
 		if _, ok := xConvUndecryptable(e); ok && (c.store == nil || !c.store.hasOwnKeys()) {
 			// An encrypted message we can't open: a keyless account now needs its passcode.

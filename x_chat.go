@@ -14,6 +14,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,8 @@ type xChatLib interface {
 	// send into a chat X has no key for, and the accept of the message request a reply goes into.
 	SendUnencryptedMessage(ctx context.Context, o twittermeow.SendEncryptedMessageOpts) (*response.SendMessageMutationResponse, error)
 	AcceptMessageRequest(ctx context.Context, conv, otherUserID string) (*payload.MessageEvent, error)
+	// For x_chat_send.go deleteForMe only: the user's own "Delete for you", signed, never for all.
+	DeleteXChatMessage(ctx context.Context, opts twittermeow.DeleteXChatMessageOpts) error
 	UploadXChatMedia(ctx context.Context, conv, msgID string, b []byte, ttl time.Duration) (*twittermeow.XChatMediaUploadResult, error)
 	StartXChatWebsocket(ctx context.Context) error
 	SetXChatEventHandler(h twittermeow.XChatEventHandler)
@@ -167,7 +170,13 @@ type xChat struct {
 	lookWake    chan struct{}            // closed and replaced at each look
 	rateUntil   time.Time                // no catch-up request before this
 	downTimer   *time.Timer
-	upGen       uint64 // bumps at each state change; a late down timer checks it
+	// thread -> the account's own newest read on X (emitPage sends it again after older messages)
+	read  map[string]*types.ConversationRead
+	upGen uint64 // bumps at each state change; a late down timer checks it
+	// "thread/seq" -> what a reply quote names of a message X Chat handed over (replyPreview), the
+	// newest xChatMsgCap of them; msgOrder is their order of arrival
+	msgMeta  map[string]xChatMsgMeta
+	msgOrder []string
 }
 
 func newXChat(c *xConn) *xChat {
@@ -181,9 +190,10 @@ func newXChat(c *xConn) *xChat {
 
 func newXChatWith(c *xConn, lib xChatLib, proc xChatProc) *xChat {
 	return &xChat{c: c, lib: lib, proc: proc, caught: make(chan struct{}), imported: make(chan struct{}),
-		owned: map[string]bool{}, importSeen: map[string]bool{}, newest: map[string]xChatMark{},
+		owned: map[string]bool{}, importSeen: map[string]bool{}, newest: map[string]xChatMark{}, read: map[string]*types.ConversationRead{},
 		gapBusy: map[string]bool{}, refreshFail: map[string]time.Time{}, refreshing: map[string]*xChatRefresh{},
-		keyed: map[string]bool{}, trusted: map[string]bool{}, looks: map[string]time.Time{}, lookWake: make(chan struct{})}
+		keyed: map[string]bool{}, trusted: map[string]bool{}, looks: map[string]time.Time{}, lookWake: make(chan struct{}),
+		msgMeta: map[string]xChatMsgMeta{}}
 }
 
 // status sets the X Chat source of the account status, never after Stop.
@@ -193,8 +203,18 @@ func (x *xChat) status(st *AccountStatus) {
 	}
 }
 
-// mark keeps the newest message of a thread sent to the server.
+// mark keeps the newest message of a thread sent to the server, and the account's own newest read.
 func (x *xChat) mark(thread string, evt types.TwitterEvent) {
+	if r, ok := evt.(*types.ConversationRead); ok {
+		if r.SenderID == "" || r.SenderID == x.c.accountID {
+			x.mu.Lock()
+			if old := x.read[thread]; old == nil || r.ID == "" || old.ID == "" || xSeqLess(old.ID, r.ID) {
+				x.read[thread] = r
+			}
+			x.mu.Unlock()
+		}
+		return
+	}
 	m, ok := evt.(*types.Message)
 	if !ok || m.SequenceID == "" {
 		return
@@ -208,6 +228,44 @@ func (x *xChat) mark(thread string, evt types.TwitterEvent) {
 		x.newest[thread] = xChatMark{ts: ts, seq: m.SequenceID}
 	}
 	x.mu.Unlock()
+}
+
+// xChatMsgCap bounds msgMeta: replies go to recent messages, and an older one goes as text alone.
+const xChatMsgCap = 5000
+
+// xChatMsgMeta: what X Chat's reply preview names of the replied-to message besides its sequence id.
+type xChatMsgMeta struct {
+	uuid   string // the message's own id (X Chat's message_id, the library's RequestID); "" if X gave none
+	sender string // numeric user id
+}
+
+// remember keeps what a reply to this message needs: every X Chat message fetched, whether it
+// goes to the server now or was sent before. Notices are not quoted.
+func (x *xChat) remember(thread string, evt types.TwitterEvent) {
+	if m, ok := evt.(*types.Message); ok && m.MessageData.Notice == nil {
+		x.rememberMsg(thread, m.SequenceID, m.RequestID, m.MessageData.SenderID)
+	}
+}
+
+func (x *xChat) rememberMsg(thread, seq, uuid, sender string) {
+	if !xDigitsRe.MatchString(seq) || !xDigitsRe.MatchString(sender) {
+		return
+	}
+	k := thread + "/" + seq
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	old, ok := x.msgMeta[k]
+	if !ok {
+		x.msgOrder = append(x.msgOrder, k)
+		if len(x.msgOrder) > xChatMsgCap {
+			delete(x.msgMeta, x.msgOrder[0])
+			x.msgOrder = x.msgOrder[1:]
+		}
+	}
+	if uuid == "" {
+		uuid = old.uuid
+	}
+	x.msgMeta[k] = xChatMsgMeta{uuid: uuid, sender: sender}
 }
 
 // boundary: what the processor may drop of a snapshot item (reference xchat_reconnect.go:300-306:
@@ -577,11 +635,15 @@ func (x *xChat) importConv(conv string) (ok, skipped bool) {
 // emitPage sends a conversation page's events after prev and before cur ("" = no bound).
 // once: each event goes out once (seen "xc:"+seq, shared with the live path); fetch_history
 // sends what it is asked for again (the server's external_id drops repeats). Group renames
-// inside a page are history: never sent as the current name. It gives the messages sent.
+// inside a page are history: never sent as the current name. Pages carry no reads: the
+// account's own newest (the inbox's, before the page) goes again after the page's messages, or
+// the recent ones would stay unread (the server marks only what it holds). It gives the
+// messages sent.
 func (x *xChat) emitPage(thread string, evs []xChatPageEvt, prev, cur string, history, once bool) int {
 	cx := x.convCtx(thread, history)
 	n := 0
 	for _, e := range evs {
+		x.remember(thread, e.evt)
 		if prev != "" && !xSeqLess(prev, e.seq) {
 			continue
 		}
@@ -601,6 +663,14 @@ func (x *xChat) emitPage(thread string, evs []xChatPageEvt, prev, cur string, hi
 			x.c.emitOut(o)
 		}
 		x.mark(thread, e.evt)
+	}
+	x.mu.Lock()
+	r := x.read[thread]
+	x.mu.Unlock()
+	if n > 0 && r != nil {
+		for _, o := range xConvEvent(cx, r) {
+			x.c.emitOut(o)
+		}
 	}
 	return n
 }
@@ -973,15 +1043,22 @@ func (x *xChat) learn(item *response.XChatInboxItem) bool {
 			}
 		}
 	}
+	removed := map[string]bool{}
 	for _, r := range d.GroupRemovedUsers {
 		if xChatResultID(r) == self {
 			out = true
 		}
+		removed[xChatResultID(r)] = true
 	}
 	member := false
+	var members []string // the group's member ids when X Chat listed them (nil: keep the last list)
 	if xIsGroup(thread) {
 		lists := len(d.ParticipantsResults) + len(d.GroupMembersResults) + len(d.GroupAdminsResults)
 		member = (in && !out) || (lists == 0 && !out && x.c.store.hasConvKey(thread))
+		if lists > 0 {
+			all := slices.Concat(d.ParticipantsResults, d.GroupMembersResults, d.GroupAdminsResults)
+			members = slices.DeleteFunc(xMemberIDs(all, xChatResultID), func(id string) bool { return removed[id] })
+		}
 	} else {
 		member = xOtherParty(thread, self) != ""
 	}
@@ -1021,6 +1098,9 @@ func (x *xChat) learn(item *response.XChatInboxItem) bool {
 		}
 	}
 	info.Member = member
+	if members != nil {
+		info.Members = members
+	}
 	x.c.convs[thread] = &info
 	if x.c.contactsSeen == nil {
 		x.c.contactsSeen = map[string]ContactInfo{}
@@ -1190,6 +1270,7 @@ func (x *xChat) onEvent(_ context.Context, evt types.TwitterEvent) bool {
 			return true
 		}
 	}
+	x.remember(thread, evt)
 	if id != "" && !x.c.seen.add("xc:"+id) {
 		return true
 	}

@@ -43,6 +43,12 @@ const (
 	realtimeHeartbeatRejectionWindow = 5 * time.Minute
 )
 
+// realtimeSilenceLimit is how long the stream may send nothing before it's taken as dead and redialed. The
+// server sends lines on its own (heartbeat events); Beeper's client gives each line 20 s on the same endpoint
+// (beeper/linkedin linkedin_messaging/linkedin.py), so this leaves a wide margin. Longer than
+// realtimeStableUptime, so a silent stream redials quietly, like one the server closed. A var for tests.
+var realtimeSilenceLimit = 2 * time.Minute
+
 var (
 	errHeartbeatRejected  = errors.New("heartbeat rejected")
 	errRealtimeStreamRead = errors.New("failed to read realtime stream")
@@ -253,10 +259,19 @@ func (c *Client) readRealtimeStream(ctx context.Context) (time.Duration, error) 
 		c.runHeartbeatsLoop(streamCtx, stopStream)
 	}()
 
+	// A stream that stays open but stops sending (our heartbeats still answered) would otherwise read forever
+	// with nothing arriving while the account says Active.
+	silence := realtimeSilenceLimit
+	quiet := time.AfterFunc(silence, func() {
+		stopStream(fmt.Errorf("%w: nothing for %s", errRealtimeStreamRead, silence))
+	})
+	defer quiet.Stop()
+
 	log.Info().Stringer("realtime_session_id", c.realtimeSessionID).Msg("Reading realtime stream")
 	reader := bufio.NewReader(realtimeResp.Body)
 	for {
 		line, err := reader.ReadBytes('\n')
+		quiet.Reset(silence)
 		if streamCtx.Err() != nil {
 			return time.Since(connectedAt), context.Cause(streamCtx)
 		} else if err != nil {

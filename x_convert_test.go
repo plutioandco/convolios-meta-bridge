@@ -17,6 +17,7 @@ import (
 
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/crypto"
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/data/types"
+	"go.mau.fi/mautrix-twitter/pkg/twittermeow/methods"
 )
 
 const xConvTMs = "1765000000000"
@@ -664,11 +665,59 @@ func TestXConvUnsupported(t *testing.T) {
 	}
 
 	// Event types we don't convert.
-	for _, e := range []types.TwitterEvent{&types.ConversationRead{}, &types.XChatTyping{}, &types.ParticipantsJoin{},
+	for _, e := range []types.TwitterEvent{&types.XChatTyping{}, &types.ParticipantsJoin{},
 		&types.ConversationCreate{}, &types.TrustConversation{}, &types.XChatKeyChange{}, &types.PollingError{}, nil} {
 		if outs := xConvEvent(c, e); outs != nil {
 			t.Errorf("%T: %+v", e, outs)
 		}
+	}
+}
+
+func TestXConvRead(t *testing.T) {
+	c := xConvTCtx(false)
+	// The account's own read, no sender (the inbox's last read): read_self, up to the message's own time.
+	outs := xConvEvent(c, &types.ConversationRead{ConversationID: "200-100", LastReadEventID: "1865000000000000002"})
+	upTo := methods.ParseSnowflake("1865000000000000002")
+	want := []xConvOut{{EvReceipt, &Receipt{ThreadID: "100-200", ExternalIDs: []string{"x:1865000000000000002"}, Type: "read_self",
+		From: Party{Handle: "100"}, At: upTo, ReadUpTo: &upTo}}}
+	if !reflect.DeepEqual(outs, want) {
+		t.Fatalf("own read: %+v", outs)
+	}
+	// Bo read it: read, from Bo; never past when it was read.
+	r, ok := xConvRead(c, &types.ConversationRead{ID: "1950", Time: xConvTMs, ConversationID: "100-200", LastReadEventID: "2005000000000000002", SenderID: "200"})
+	if !ok || r.Type != "read" || r.From != xConvTBo || !r.At.Equal(xConvTAt) || !r.ReadUpTo.Equal(xConvTAt) {
+		t.Fatalf("bo's read: %+v %v", r, ok)
+	}
+	// A group: anyone in it.
+	if r, ok := xConvRead(c, &types.ConversationRead{ConversationID: "300", LastReadEventID: "1865000000000000002", SenderID: "400"}); !ok || r.ThreadID != "300" || r.Type != "read" {
+		t.Fatalf("group read: %+v %v", r, ok)
+	}
+
+	// X Chat: sequence ids are no times, so up to when it was read.
+	xc := xConvTCtx(true)
+	r, ok = xConvRead(xc, &types.ConversationRead{ID: "7600", Time: xConvTMs, ConversationID: "100:200", LastReadEventID: "7500", SenderID: "100"})
+	if !ok || r.ThreadID != "100-200" || r.Type != "read_self" || !reflect.DeepEqual(r.ExternalIDs, []string{"x:7500"}) || !r.ReadUpTo.Equal(xConvTAt) {
+		t.Fatalf("x chat own read: %+v %v", r, ok)
+	}
+	drops := map[string]struct {
+		c xConvCtx
+		r types.ConversationRead
+	}{
+		"no last read":      {c, types.ConversationRead{ConversationID: "100-200"}},
+		"last read uuid":    {xc, types.ConversationRead{Time: xConvTMs, ConversationID: "100:200", LastReadEventID: "0b7c4a62-5f0e"}},
+		"bad conversation":  {c, types.ConversationRead{ConversationID: "abc", LastReadEventID: "1865000000000000002"}},
+		"not in the dm":     {c, types.ConversationRead{ConversationID: "100-200", LastReadEventID: "1865000000000000002", SenderID: "300"}},
+		"someone else's dm": {c, types.ConversationRead{ConversationID: "200-300", LastReadEventID: "1865000000000000002"}},
+		"bad sender":        {c, types.ConversationRead{ConversationID: "300", LastReadEventID: "1865000000000000002", SenderID: "bo"}},
+		"x chat no time":    {xc, types.ConversationRead{ConversationID: "100:200", LastReadEventID: "7500"}},
+	}
+	for name, d := range drops {
+		if got, ok := xConvRead(d.c, &d.r); ok {
+			t.Errorf("%s: kept %+v", name, got)
+		}
+	}
+	if _, ok := xConvRead(xConvCtx{}, &types.ConversationRead{ConversationID: "100-200", LastReadEventID: "1865000000000000002"}); ok {
+		t.Errorf("kept with no account")
 	}
 }
 
@@ -690,6 +739,36 @@ func TestXConvContact(t *testing.T) {
 	}{{"abc", &types.User{}}, {"", &types.User{}}, {"200", nil}} {
 		if got, ok := xConvContact(bad.id, bad.u); ok {
 			t.Errorf("kept %+v", got)
+		}
+	}
+}
+
+// TestXConvPartyPicture: a message names its people with the picture link their contact event gives (the
+// inbox can name someone a batch before the message that adds them, and doesn't say it twice); never ours.
+func TestXConvPartyPicture(t *testing.T) {
+	const pic = "https://pbs.twimg.com/profile_images/1/bo_normal.jpg"
+	for _, encrypted := range []bool{false, true} {
+		c := xConvTCtx(encrypted)
+		c.Users["200"].ProfileImageURLHTTPS = pic
+		c.Users["100"] = &types.User{Name: "Me", ScreenName: "me_test", ProfileImageURLHTTPS: "https://pbs.twimg.com/profile_images/9/me_normal.jpg"}
+		bo := Party{Handle: "200", Name: "Bo Test", Username: "bo_test", AvatarURL: pic}
+		conv := "100-200"
+		if encrypted {
+			conv = "100:200"
+		}
+
+		in := xConvTOne(t, c, xConvTMsg(encrypted, "7900", conv, "200", "hi"))
+		if in.Sender != bo || in.OtherParty == nil || *in.OtherParty != bo {
+			t.Fatalf("encrypted=%v inbound: sender %+v, other %+v", encrypted, in.Sender, in.OtherParty)
+		}
+		out := xConvTOne(t, c, xConvTMsg(encrypted, "7901", conv, "100", "hey"))
+		if out.Direction != "outbound" || out.Sender.AvatarURL != "" || out.OtherParty == nil || *out.OtherParty != bo {
+			t.Fatalf("encrypted=%v outbound: sender %+v, other %+v", encrypted, out.Sender, out.OtherParty)
+		}
+		// A link off X's picture host is none, as the contact event has it.
+		c.Users["200"].ProfileImageURLHTTPS = "https://evil.example/bo.jpg"
+		if got := xConvTOne(t, c, xConvTMsg(encrypted, "7902", conv, "200", "hi")).Sender; got.AvatarURL != "" || got.Name != "Bo Test" {
+			t.Fatalf("encrypted=%v off-host link: %+v", encrypted, got)
 		}
 	}
 }

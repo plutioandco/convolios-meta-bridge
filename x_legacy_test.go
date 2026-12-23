@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +33,7 @@ type xtLeg struct {
 	send    func(ctx context.Context, pl *payload.SendDirectMessagePayload) (*response.TwitterInboxData, error)
 	upload  func(ctx context.Context, q *payload.UploadMediaQuery, data []byte) (*response.FinalizedUploadMediaResponse, error)
 	accept  func(ctx context.Context, id string) error
+	del     func(ctx context.Context, v *payload.DMMessageDeleteMutationVariables) (*response.DMMessageDeleteMutationResponse, error)
 
 	calls   []string
 	times   []time.Time
@@ -143,6 +145,17 @@ func (f *xtLeg) AcceptConversation(ctx context.Context, id string) error {
 		return errXtNoNetwork
 	}
 	return fn(ctx, id)
+}
+
+func (f *xtLeg) DeleteMessageForMe(ctx context.Context, v *payload.DMMessageDeleteMutationVariables) (*response.DMMessageDeleteMutationResponse, error) {
+	f.record("delete:" + v.MessageID)
+	f.mu.Lock()
+	fn := f.del
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, errXtNoNetwork
+	}
+	return fn(ctx, v)
 }
 
 func (f *xtLeg) callList() []string {
@@ -264,6 +277,30 @@ func (r *xtRec) chatStates() []ChatState {
 	for _, e := range r.all() {
 		if c, ok := e.payload.(ChatState); ok && e.typ == EvChatState {
 			out = append(out, c)
+		}
+	}
+	return out
+}
+
+func (r *xtRec) receipts() []Receipt {
+	var out []Receipt
+	for _, e := range r.all() {
+		if c, ok := e.payload.(*Receipt); ok && e.typ == EvReceipt {
+			out = append(out, *c)
+		}
+	}
+	return out
+}
+
+// readOrder is every message ("m <id>") and receipt ("r <thread> <id> <type>") sent, in order.
+func (r *xtRec) readOrder() []string {
+	var out []string
+	for _, e := range r.all() {
+		switch p := e.payload.(type) {
+		case Message:
+			out = append(out, "m "+p.ExternalID)
+		case *Receipt:
+			out = append(out, "r "+p.ThreadID+" "+strings.Join(p.ExternalIDs, ",")+" "+p.Type)
 		}
 	}
 	return out

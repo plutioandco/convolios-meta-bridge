@@ -17,6 +17,10 @@ package main
 // the chat (x_chat_send.go route). Without X Chat keys of our own it fails
 // x_encrypted_needs_passcode.
 //
+// delete_for_me (DeleteForMe): one POST DMMessageDeleteMutation for a chat without keys, X's
+// "Delete for you" of one message, sent or received; a chat with keys goes to X Chat's signed
+// delete for self (x_chat_send.go deleteForMe). Never a delete for everyone.
+//
 // download_media (legacy and bare refs, and an X Chat ref of an unencrypted file): one GET, at most xSendPace.redirectMax redirects, X's
 // four media hosts only, the session cookie only to ton.x.com / ton.twitter.com, the body capped,
 // nothing about the file logged.
@@ -53,6 +57,7 @@ var xSendPace = struct {
 	sendBudget, sendGrace      time.Duration // the POST; then how long a late answer is still waited for
 	sendConnMax                int32         // connections the POST may try (the library retries only unsent ones)
 	acceptGap                  time.Duration // between accepting a message request and the reply into it (jittered by a third)
+	deleteBudget               time.Duration // one delete_for_me, either transport (inside the server's 60 s call)
 	downloadMax                int64         // bytes, one download_media answer
 	downloadTimeout            time.Duration
 	redirectMax                int
@@ -63,7 +68,7 @@ var xSendPace = struct {
 	uploadBudget: 75 * time.Second, uploadStatusMax: 20, uploadStatusGap: time.Second,
 	listWait:   30 * time.Second,
 	sendBudget: 25 * time.Second, sendGrace: 5 * time.Second, sendConnMax: 3,
-	acceptGap:   1500 * time.Millisecond,
+	acceptGap: 1500 * time.Millisecond, deleteBudget: 30 * time.Second,
 	downloadMax: 100 << 20, downloadTimeout: 100 * time.Second, redirectMax: 3,
 }
 
@@ -406,6 +411,94 @@ func (c *xConn) legAcceptFailed(ctx context.Context, p sendParams, err error) (*
 	// X said no to the accept: the chat can't be replied to from here.
 	c.sg.RecordRefusal()
 	return nil, &providerRefusal{reason: "x_cannot_message", err: detail}
+}
+
+// DeleteForMe is delete_for_me (CONTRACT.md §2): the message leaves the user's own copy of the
+// chat, sent or received, as X's "Delete for you" does. The other side keeps theirs; nothing here
+// deletes for everyone. A chat with keys goes through X Chat (the delete is signed), every other
+// one through legacy, plain X Chat chats too, as mautrix-twitter routes it (handlematrix.go
+// HandleMatrixMessageRemove). One action from the budget, taken once the call can go out.
+func (c *xConn) DeleteForMe(ctx context.Context, p unsendParams) error {
+	if c.stopping.Load() {
+		return &notSent{reason: "not_connected", err: errors.New("x connector stopped")}
+	}
+	thread := xThreadID(p.ThreadID)
+	if !xValidThread(thread) || (!xIsGroup(thread) && xOtherParty(thread, c.accountID) == "") {
+		return &notSent{reason: "invalid_chat", err: errors.New("thread_id is not an X thread of this account")}
+	}
+	id := xParseExternalID(p.ExternalID)
+	if !xDigitsRe.MatchString(id) {
+		return &notSent{reason: "invalid_message", err: errors.New("external_id is not an X message id")}
+	}
+	if (c.store != nil && c.xchat.isKeyed(thread)) || c.legacyOff.Load() {
+		return c.deleteXChat(ctx, thread, id, true)
+	}
+	if c.userNeeded() || !c.pageLoaded.Load() || c.leg == nil {
+		return &notSent{reason: "not_connected", err: errors.New("x connector not connected")}
+	}
+	if !c.chatListed() {
+		// Whether this chat has keys is not known yet (as on a send). A wait, spending nothing.
+		return &limitError{kind: errXChatsNotListed, retryAfter: xSendPace.listWait}
+	}
+	if err := c.sg.CheckAction(); err != nil {
+		return err
+	}
+	ctx, cancel := c.sendCtx(ctx)
+	defer cancel()
+	ctx, cancelDel := context.WithTimeout(ctx, xSendPace.deleteBudget)
+	defer cancelDel()
+	resp, err := xBounded(c.libLog.WithContext(ctx), func(ctx context.Context) (*response.DMMessageDeleteMutationResponse, error) {
+		return c.leg.DeleteMessageForMe(ctx, &payload.DMMessageDeleteMutationVariables{MessageID: id})
+	})
+	if err == nil && (resp == nil || resp.Data.DmMessageHideDelete == "") {
+		// The library reads only data: an answer of errors alone is a delete that did not happen.
+		err = errors.New("x answered the delete with no result")
+	}
+	if err != nil {
+		return c.legDeleteFailed(ctx, thread, id, err)
+	}
+	return nil
+}
+
+// deleteXChat hands one delete to the X Chat transport. check = take the action from the budget
+// (false when the legacy side already took it).
+func (c *xConn) deleteXChat(ctx context.Context, thread, id string, check bool) error {
+	if c.store == nil || !c.store.hasOwnKeys() {
+		return &notSent{reason: "x_encrypted_needs_passcode", err: errors.New("encrypted conversation and no X Chat keys")}
+	}
+	if c.userNeeded() {
+		return &notSent{reason: "not_connected", err: errors.New("x account needs a new sign-in")}
+	}
+	return c.xchat.deleteForMe(ctx, thread, id, check)
+}
+
+// legDeleteFailed maps a failed legacy delete as legAcceptFailed maps an accept. The message stays
+// on X either way; the parent asks again later, and after its last try shows the message again.
+func (c *xConn) legDeleteFailed(ctx context.Context, thread, id string, err error) error {
+	kind, _, until := xClassify(err, time.Now())
+	code, status := xCode(err), xHTTPStatus(err)
+	detail := errors.New("x delete: " + xErrDetail(err))
+	switch {
+	case kind == xErrRateLimited:
+		return &limitError{kind: ErrProviderRateLimited, retryAfter: max(time.Until(until), time.Second)}
+	case kind == xErrToken:
+		c.setSource(xSrcLegacy, &AccountStatus{State: StateNeedsUser, Reason: "token_invalidated"})
+		return &notSent{reason: "not_connected", err: detail}
+	case kind == xErrLocked, kind == xErrSuspended, code == 64:
+		c.setSource(xSrcLegacy, xRestricted(err))
+		c.sg.RecordRefusal()
+		return &providerRefusal{reason: "x_restricted", err: detail}
+	case kind == xErrNotActive:
+		// 141: this account is X Chat only now (as on a send). The action is already taken.
+		c.xchatOnly()
+		return c.deleteXChat(ctx, thread, id, false)
+	case status >= 400 && status < 500 && status != 408:
+		// X said no to this delete (a message it doesn't know, or not ours to hide). Not counted as a
+		// refusal: it is about one message, and the parent's retries would pause every send for a day.
+		return &providerRefusal{reason: "x_refused", err: detail}
+	}
+	// No answer, X busy, or an answer without a result: whether it landed is not known.
+	return detail
 }
 
 // legUpload uploads one attachment and gives X's answer: a media id (digits) that X finished

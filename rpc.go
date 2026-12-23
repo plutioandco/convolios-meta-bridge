@@ -150,6 +150,8 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return call(raw, func(p muteParams) (any, *rpcErr) { return b.SetMute(ctx, p) })
 	case "unsend":
 		return call(raw, func(p unsendParams) (any, *rpcErr) { return b.Unsend(ctx, p) })
+	case "delete_for_me":
+		return call(raw, func(p unsendParams) (any, *rpcErr) { return b.DeleteForMe(ctx, p) })
 	case "set_viewing":
 		return call(raw, func(p viewingParams) (any, *rpcErr) { return b.SetViewing(ctx, p) })
 	case "fetch_history":

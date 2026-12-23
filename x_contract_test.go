@@ -683,6 +683,36 @@ func TestXContractSamples(t *testing.T) {
 		})
 	}
 
+	// ─── delete_for_me ──────────────────────────────────────────────────────
+	t.Run("delete_for_me.legacy", func(t *testing.T) {
+		leg := &xtLeg{}
+		leg.del = xdDone
+		b, _, _ := xtSendConn(t, leg, xtLegOpts{})
+		out := xkRPC(t, b, nil, "delete_for_me", xdP(xtThread, "x:"+xtID(999)))
+		xkWant(t, "delete_for_me.legacy", out, "ok")
+		add(t, "delete_for_me.legacy", out)
+	})
+	deleteErrs := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "provider_rate_limited", err: xtTwitterErrs(429, 88), want: "error -32010"},
+		{name: "x_refused", err: xtTwitterErrs(404, 34), want: "error -32011"},
+	}
+	for _, tc := range deleteErrs {
+		t.Run("delete_for_me.error."+tc.name, func(t *testing.T) {
+			leg := &xtLeg{}
+			leg.del = func(context.Context, *payload.DMMessageDeleteMutationVariables) (*response.DMMessageDeleteMutationResponse, error) {
+				return nil, tc.err
+			}
+			b, _, _ := xtSendConn(t, leg, xtLegOpts{})
+			out := xkRPC(t, b, nil, "delete_for_me", xdP(xtThread, "x:"+xtID(999)))
+			xkWant(t, "delete_for_me.error."+tc.name, out, tc.want)
+			add(t, "delete_for_me.error."+tc.name, out)
+		})
+	}
+
 	// ─── download_media / export_store ──────────────────────────────────────
 	t.Run("download_media", func(t *testing.T) {
 		b := xtDLConn(t, &xtDL{h: func(*http.Request) *http.Response { return xtResp(200, xtPNG, "Content-Type", "image/png") }})

@@ -15,7 +15,8 @@ Owner: X bridge chat. Written 18 Dec 2026. Both sides are built against this fil
 - thread_id is always the LEGACY form: 1:1 = `<low>-<high>` (numeric order), group = bare digits. X Chat ids are mapped:
   `a:b` -> `a-b`, `g123` -> `123`. Never emit `a:b` or `g123`.
 - external_id = `x:` + legacy message id (snowflake), or `x:` + X Chat sequence id. Always the `x:` prefix.
-- Party.handle = numeric user id. Party.username = @handle without `@`. Party.name = display name.
+- Party.handle = numeric user id. Party.username = @handle without `@`. Party.name = display name. Party.avatar_url (23 Dec) =
+  their picture link as `contact` gives it, never ours: the inbox can name someone before the message that adds them.
 - DM: `other_party` is always set (the other user's numeric id), also on outbound.
 - Every id that points at a message has the `x:` form too: `reply_to_id`, and the targets of reaction / edit / delete events.
 - thread_kind `dm` or `group`; `thread_name` for groups when X gives one.
@@ -80,9 +81,11 @@ Owner: X bridge chat. Written 18 Dec 2026. Both sides are built against this fil
 Start = live transports + import. `backfilled:false` -> first import of every conversation (paced). `true` -> only what changed.
 
 ### send_message (unchanged shape)
-`{account_id, thread_id, text, client_id, reply_to_id?, attachment?{data,mime,name}, new_chat?, queued?}`
+`{account_id, thread_id, text, client_id, reply_to_id?, reply_text?, attachment?{data,mime,name}, new_chat?, queued?}`
 - `thread_id` is the legacy form. A new 1:1 chat arrives as `<low>-<high>` too (the server builds it from the two ids).
 - Result `{external_id:"x:<id>", thread_id:<legacy form>, sent_at, attachment?}`.
+  ADDED 23 Dec: a sent file's `attachment` can come with no `media_ref` (X Chat's unencrypted upload, or X's answer with no
+  link yet). The server stores it anyway, from the bytes it just sent (sync/bridge.ts `held`, media.ts cacheSentMedia).
 - Errors use the existing kinds: safeguard wait -32010 (`retry_after_ms`), provider said no -32011 (`reason`), never left -32012.
   Reasons (snake case, prefix `x_`): `x_refused`, `x_cannot_message` (recipient doesn't accept DMs), `x_encrypted_needs_passcode`
   (X Chat conversation and no keys), `x_too_long`, `x_media_rejected`, `x_rate_limited`, `x_restricted`, `not_connected`.
@@ -113,8 +116,12 @@ Start = live transports + import. `backfilled:false` -> first import of every co
   Accept on reply works there too: X Chat's own accept (`AcceptMessageRequest`, one request naming the other user), about
   1.5 s, then the message, with the error kinds of the legacy accept. A request is what X Chat's newest word on the chat
   says (the inbox item's newest event, a live message), else legacy's `trusted:false`. A group request is not accepted there.
-- X Chat ignores `reply_to_id` (ADDED 18 Dec): its reply preview needs the replied-to message's uuid and sender, which
-  `x:<sequence id>` does not carry. The text goes alone and the send answers success. Legacy sends carry the reply.
+- X Chat replies carry the quote (CHANGED 23 Dec, was: ignored since 18 Dec). Its reply preview names the replied-to
+  message's uuid, sequence id and sender; `reply_to_id` carries only the sequence id, so the helper keeps the uuid and
+  sender of every X Chat message it fetches or sends (the newest 5000, x_chat.go `remember`), adds the sender's name and
+  `reply_text` (the server's words of it), and sends that in the one send request. A message it has not seen since it
+  started (an old one, after a restart) goes as text alone, with success, as on LinkedIn: no extra request to X to look
+  it up. Legacy sends carry the reply by its id.
 - `mentions` / `mention_labels` are ignored: on X a mention is `@username` in the text.
 
 ### fetch_history (unchanged shape)
@@ -137,8 +144,26 @@ Start = live transports + import. `backfilled:false` -> first import of every co
 - Holds conversation keys (per conversation, per key version) and the cached X session. Never the account's own keys, never cookies, never the passcode.
 - At resume the server writes the last sealed copy to `<data-dir>/<state.db>`. A missing or unreadable file is not an error: start empty.
 
+### delete_for_me `{account_id, thread_id, external_id}` -> `{ok:true}` (ADDED 23 Dec)
+- X's own "Delete for you": the message leaves the user's copy of the chat, sent or received. The other side keeps
+  theirs. Never delete for everyone: X Chat's `DeleteForAll` stays false (`x_never_test.go` holds both calls to their lines).
+- A chat with keys: X Chat's signed delete (twittermeow messaging.go `DeleteXChatMessage`, for self). Every other chat:
+  legacy GraphQL `DMMessageDeleteMutation` (messaging.go `DeleteMessageForMe`), as mautrix-twitter routes it
+  (handlematrix.go `HandleMatrixMessageRemove`). Legacy answering 141: the same delete through X Chat.
+- One action from the budget (§7), taken once the call can go out. Errors as a send: -32010 held (action budget, X's rate
+  limit, X Chat's chat list not in yet), -32011 `x_restricted` | `x_refused`, -32012 `invalid_chat` | `invalid_message` |
+  `not_connected` | `x_encrypted_needs_passcode`, -32000 not known whether it landed (the stack asks again).
+- Other channels answer -32011 `delete_unsupported`.
+
+### group_members `{account_id, thread_id}` -> `{members, left}` (ADDED 23 Dec)
+- The composer's "@" list for a group, from what the helper already holds: the legacy inbox's participants and X Chat's
+  participant, member and admin lists minus its removed users, whichever came last (a page without a list keeps the last
+  one). Nothing is asked of X. Each member: `{token, handle}` = their user id, `name`, `username` (no "@"), `self`.
+- A group not listed yet: `{members:[]}` (the stack offers who wrote there). A group the account left: `left:true`. A 1:1:
+  `{none:true}`.
+
 ### Not in v1 (answer as the other channels do for "unsupported")
-react, edit, unsend, set_mute, set_viewing (no-op), mark_read (no-op success), list_chats, fetch_latest, group_members, avatar.
+react, edit, unsend (for everyone), set_mute, set_viewing (no-op), mark_read (no-op success), list_chats, fetch_latest, avatar.
 Accepting, declining or deleting a message request as its own action (a reply accepts, as on x.com; nothing else does).
 logout = drop our copy only (never X's logout).
 
@@ -148,6 +173,11 @@ logout = drop our copy only (never X's logout).
 - `message_edited`, `message_deleted`, `reaction` for what the transports deliver (inbound only).
 - `contact` `{handle, name, username, avatar_url, source:"profile"}` for every user seen (deduped in memory).
 - `chat_state` `{thread_id, name}` for group names.
+- `receipt` `{thread_id, external_ids:["x:<last read id>"], type:"read_self"|"read", from, at, read_up_to}` (ADDED 23 Dec):
+  how far a chat is read on X. `read_self` = this account read it (on X's app or x.com), so those messages clear here;
+  `read` = the other person did. From X's read events (legacy conversation_read, X Chat mark-read) and from the inbox's
+  last read id, kept per conversation and sent after each page's messages (inbox, conversation and history pages, and
+  X Chat pages), since the stack marks only messages it already has. Inbound only: nothing is sent to X (ANTI_BAN T4).
 - `cookies_updated {cookies}` after any page load that changed the jar.
 - `sync_progress {backfill:"complete"}` once the first import is done; `sync_progress {state:{...}}` for small non-secret cursors
   (polling cursor, max handled sequence id, safeguards `sg`). Nothing secret goes in `state`: it is stored unsealed.

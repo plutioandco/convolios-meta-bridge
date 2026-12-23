@@ -267,12 +267,12 @@ func (c *instagramConn) handleEvent(ctx context.Context, raw slidetypes.ClientEv
 		if dgw.IsUnauthorized(evt.Error) {
 			// One unauthorized socket isn't a logout: re-check with a cheap call first.
 			if _, err := c.client.ReloadIndex(c.ctx); err != nil {
-				st, _ := classifyMetaError(err)
-				if st == "" {
-					st = "token_invalidated"
+				st, stop := afterUnauthorized(err)
+				c.status(st)
+				if stop {
+					return fmt.Errorf("unauthorized; stop reconnects")
 				}
-				c.status(healthFromLoginStatus(st, err))
-				return fmt.Errorf("unauthorized; stop reconnects")
+				return nil
 			}
 		}
 		c.status(AccountStatus{State: StateWaiting, Reason: "disconnected", Detail: errString(evt.Error)})
@@ -380,6 +380,20 @@ func (c *instagramConn) learnThreads(e slidetypes.Edged[slidetypes.Node[slidetyp
 			t.SlideMessages = saved
 		}
 	}
+}
+
+// afterUnauthorized is what an unauthorized socket means once the page reload failed, and
+// whether to stop redialing. Only an answer the library names (signed out, a challenge,
+// suspended, rate limited) stops it, as before. Any other failure (this Mac just woke
+// with no network yet, a timeout, a 5xx) is not a logout: the session says it's reconnecting
+// and the library keeps redialing, re-checking on the next unauthorized socket. It used to be
+// taken as a logout, so a Mac waking without its network lost a working Instagram session.
+func afterUnauthorized(reloadErr error) (AccountStatus, bool) {
+	st, known := classifyMetaError(reloadErr)
+	if !known {
+		return AccountStatus{State: StateWaiting, Reason: "disconnected", Detail: errString(reloadErr)}, false
+	}
+	return healthFromLoginStatus(st, reloadErr), true
 }
 
 func (c *instagramConn) maybeCookieUpdate() {
