@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -222,6 +223,18 @@ func (p *xcProc) SequenceCheckpointBlocked() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.blocked || len(p.failed) > 0 || len(p.unresolved) > 0
+}
+func (p *xcProc) CheckpointBlockers() (int, int, int, string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	chats, oldest := map[string]bool{}, ""
+	for seq, conv := range p.failed {
+		chats[conv] = true
+		if oldest == "" || xSeqLess(seq, oldest) {
+			oldest = seq
+		}
+	}
+	return len(p.failed), len(chats), len(p.unresolved), oldest
 }
 func (p *xcProc) SetFailedEventPersistence(failed map[string]string, persist func(context.Context, map[string]string) error) error {
 	p.mu.Lock()
@@ -871,6 +884,105 @@ func TestXChatPullVersion(t *testing.T) {
 		}
 		if got := sent(); !slices.Equal(got, []string{lib0, lib0}) {
 			t.Errorf("pull versions sent %v, want the library's both times", got)
+		}
+	})
+}
+
+// Every catch-up says how it went in one line the server keeps (logScrub's info list): on 0.3.48
+// an X reconnect left no line at all, so a Mac's log couldn't tell a reconnect from none, how
+// long X was gone, or what held the checkpoint. down_s: since the last live socket ended.
+func TestXChatConnectedLine(t *testing.T) {
+	lines := func(log *xtLog) []map[string]any {
+		var out []map[string]any
+		for _, l := range strings.Split(log.String(), "\n") {
+			var m map[string]any
+			if json.Unmarshal([]byte(l), &m) == nil && m["message"] == "x chat connected" {
+				delete(m, "message")
+				delete(m, "level")
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+	conn := func(t *testing.T) (*xConn, *xChat, *xcLib, *xcProc, *xtLog) {
+		c, _, fx, lib, proc := xcConn(t, false)
+		log := &xtLog{}
+		c.log = zerolog.New(log)
+		xtiCaught(fx) // the first import is long done (backfilled)
+		return c, fx, lib, proc, log
+	}
+
+	t.Run("first, reconnect, nothing new", func(t *testing.T) {
+		_, fx, lib, _, log := conn(t)
+		var mu sync.Mutex
+		now := time.UnixMilli(1766000000000)
+		var reads atomic.Int32
+		xChatNow = func() time.Time { reads.Add(1); mu.Lock(); defer mu.Unlock(); return now }
+		later := func(d time.Duration) { mu.Lock(); now = now.Add(d); mu.Unlock() }
+		lib.initial = func(_ context.Context, v *payload.GetInitialXChatPageQueryVariables) (*response.GetInitialXChatPageQueryResponse, error) {
+			if v.MaxLocalSequenceId == "" { // no checkpoint: the whole inbox, two pages
+				return xcInit(response.XChatInboxPage{MaxUserSequenceID: ptr.Ptr("100"),
+					InboxCursor: response.XChatInboxCursor{CursorID: "c0", GraphSnapshotID: "g"}}), nil
+			}
+			return xcInit(response.XChatInboxPage{MaxUserSequenceID: ptr.Ptr("200"),
+				MessageEventsCursor: &response.XChatMessageEventsCursor{MaxLocalSequenceID: "200", PullFinished: true}}), nil
+		}
+		lib.inbox = func(context.Context, *payload.GetInboxPageRequestQueryVariables) (*response.GetInboxPageRequestQueryResponse, error) {
+			return xcInbox(response.XChatInboxPage{InboxCursor: response.XChatInboxCursor{PullFinished: true}}), nil
+		}
+		// drop ends a live socket (the library cancels its context) d after now, and waits until
+		// it was noted; then the next socket comes up after.
+		drop := func(cancel context.CancelFunc, d, after time.Duration) {
+			later(d)
+			n := reads.Load()
+			cancel()
+			for end := time.Now().Add(2 * time.Second); reads.Load() == n && time.Now().Before(end); {
+				time.Sleep(time.Millisecond)
+			}
+			later(after)
+		}
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		if err := fx.onConnect(ctx1, xcNoDrain); err != nil {
+			t.Fatal(err)
+		}
+		drop(cancel1, 5*time.Minute, 90*time.Second)
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		if err := fx.onConnect(ctx2, xcNoDrain); err != nil {
+			t.Fatal(err)
+		}
+		drop(cancel2, time.Hour, 2500*time.Millisecond)
+		if err := fx.onConnect(context.Background(), xcNoDrain); err != nil {
+			t.Fatal(err)
+		}
+		want := []map[string]any{
+			{"catchup": "first", "pages": 2.0, "checkpoint": "saved"},
+			{"catchup": "delta", "pages": 1.0, "checkpoint": "saved", "down_s": 90.0},
+			{"catchup": "delta", "pages": 1.0, "checkpoint": "unchanged", "down_s": 2.0},
+		}
+		if got := lines(log); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("lines %v, want %v", got, want)
+		}
+	})
+
+	t.Run("held", func(t *testing.T) {
+		c, fx, lib, proc, log := conn(t)
+		conv := xchatConvID(xtThread)
+		c.saveState(xChatStateSeq, "10")
+		proc.failing = map[string]string{"20": conv}
+		proc.unresolved = map[string]bool{conv: true}
+		lib.initial = func(context.Context, *payload.GetInitialXChatPageQueryVariables) (*response.GetInitialXChatPageQueryResponse, error) {
+			return xcInit(response.XChatInboxPage{MaxUserSequenceID: ptr.Ptr("30"),
+				EncodedMessageEvents: []string{xcPageEvt(t, "20", conv)},
+				MessageEventsCursor:  &response.XChatMessageEventsCursor{PullFinished: true}}), nil
+		}
+		if err := fx.onConnect(context.Background(), xcNoDrain); err != nil {
+			t.Fatal(err)
+		}
+		want := []map[string]any{{"catchup": "delta", "pages": 1.0, "checkpoint": "held", "failed": 1.0, "failed_chats": 1.0, "gaps": 1.0}}
+		if got := lines(log); fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Errorf("lines %v, want %v", got, want)
 		}
 	})
 }

@@ -71,6 +71,7 @@ type xChatProc interface {
 	MarkConversationCaughtUp(conv string)
 	ConversationGapUnresolved(conv string) bool
 	SequenceCheckpointBlocked() bool
+	CheckpointBlockers() (failedEvents, failedConversations, unresolvedGaps int, oldestFailedSequenceID string)
 	ConversationSequenceID(conv string) string
 	CapHandledSequenceID(limit string)
 	ProcessEncodedMessageEvents(ctx context.Context, encoded []string) error
@@ -167,6 +168,7 @@ type xChat struct {
 	importCut  atomic.Bool   // the per-chat import stopped early: no backfill complete
 	catchMu    sync.Mutex    // one catch-up at a time
 	reached    atomic.Value  // string: where the last catch-up got to (onGap: newer is live)
+	dropped    atomic.Int64  // unix ms the last live socket ended (0: none since the last connected line)
 	legacyDone atomic.Bool   // legacy's import ended whole and gave up waiting for ours (waitImported)
 
 	mu          sync.Mutex
@@ -175,6 +177,7 @@ type xChat struct {
 	importSeen  map[string]bool          // conversations already in importList
 	newest      map[string]xChatMark     // thread -> newest message sent to the server
 	gapBusy     map[string]bool          // conversations whose gap is being repaired
+	gapFrom     map[string]string        // conversation -> where its first failed gap repair started (until one succeeds)
 	refreshFail map[string]time.Time     // conversation -> last failed or keyless key refresh
 	refreshOK   map[string]time.Time     // conversation -> when X last answered a key refresh (none since one failed)
 	pageTries   map[string]xChatPageAsks // "conv/before" -> asks of that older page whose keys X didn't answer
@@ -223,7 +226,7 @@ func newXChat(c *xConn) *xChat {
 func newXChatWith(c *xConn, lib xChatLib, proc xChatProc) *xChat {
 	return &xChat{c: c, lib: lib, proc: proc, caught: make(chan struct{}), imported: make(chan struct{}),
 		owned: map[string]bool{}, importSeen: map[string]bool{}, newest: map[string]xChatMark{}, read: map[string]*types.ConversationRead{},
-		gapBusy: map[string]bool{}, refreshFail: map[string]time.Time{}, refreshing: map[string]*xChatRefresh{},
+		gapBusy: map[string]bool{}, gapFrom: map[string]string{}, refreshFail: map[string]time.Time{}, refreshing: map[string]*xChatRefresh{},
 		refreshOK: map[string]time.Time{}, pageTries: map[string]xChatPageAsks{},
 		keyed: map[string]bool{}, trusted: map[string]bool{}, looks: map[string]time.Time{}, lookWake: make(chan struct{}),
 		msgMeta: map[string]xChatMsgMeta{}, held: map[string][]xChatPageEvt{},
@@ -558,6 +561,7 @@ func (x *xChat) onConnect(ctx context.Context, drain twittermeow.XChatLiveDrain)
 	if published != "" {
 		pull = x.c.stateValue(xChatStatePull)
 	}
+	asked := published
 	got, err := x.catchUp(ctx, published, pull)
 	if err != nil {
 		if ctx.Err() == nil && !x.c.stopping.Load() {
@@ -588,14 +592,18 @@ func (x *xChat) onConnect(ctx context.Context, drain twittermeow.XChatLiveDrain)
 	// Saved only after the drain and only when nothing is held back (failed events,
 	// unresolved gaps), like the reference (xchat_reconnect.go:515-521), the pull version with
 	// the sequence id in one save.
+	checkpoint := "held"
 	if !x.proc.SequenceCheckpointBlocked() {
+		checkpoint = "unchanged"
 		save := map[string]string{xChatStatePull: got.pull}
 		if xSeqLess(published, maxSeq) {
 			save[xChatStateSeq] = maxSeq
 			published = maxSeq
+			checkpoint = "saved"
 		}
 		x.c.saveStates(save)
 	}
+	x.connected(ctx, asked, got, checkpoint)
 	first := false
 	x.caughtOnce.Do(func() { first = true; x.caughtUp.Store(true); close(x.caught) })
 	if first {
@@ -970,6 +978,7 @@ func (x *xChat) catchUp(ctx context.Context, published, pull string) (xCaught, e
 		if err := x.page(ctx, &page); err != nil {
 			return xCaught{}, err
 		}
+		got.pages = pages
 		if s := ptr.Val(page.MaxUserSequenceID); xSeqLess(maxSeq, s) {
 			maxSeq = s
 		}
@@ -1029,6 +1038,31 @@ type xCaught struct {
 	seq      string // the sequence id to save
 	pull     string // X's message_pull_version, from the newest page that gave one ("" none)
 	snapshot bool   // X answered the whole inbox (a snapshot), not the events after the checkpoint
+	pages    int    // inbox pages it handled
+}
+
+// connected says how a catch-up went, in the one info line the server keeps (logScrub.ts): an X
+// drop that heals inside downGrace sends no state, so on 0.3.48 a reconnect left no trace.
+// catchup: first (no checkpoint asked from), delta or snapshot; checkpoint: saved, unchanged or
+// held (with what holds it); down_s: since the last live socket ended. The library ends ctx
+// with that socket (websocket.go runConnection: readCtx), so when it ends is noted for the next.
+func (x *xChat) connected(ctx context.Context, asked string, got xCaught, checkpoint string) {
+	kind := "delta"
+	if asked == "" {
+		kind = "first"
+	} else if got.snapshot {
+		kind = "snapshot"
+	}
+	ev := x.c.log.Info().Str("catchup", kind).Int("pages", got.pages).Str("checkpoint", checkpoint)
+	if checkpoint == "held" {
+		failed, chats, gaps, _ := x.proc.CheckpointBlockers()
+		ev = ev.Int("failed", failed).Int("failed_chats", chats).Int("gaps", gaps)
+	}
+	if d := x.dropped.Swap(0); d != 0 {
+		ev = ev.Int64("down_s", int64(xChatNow().Sub(time.UnixMilli(d))/time.Second))
+	}
+	ev.Msg("x chat connected")
+	context.AfterFunc(ctx, func() { x.dropped.Store(xChatNow().UnixMilli()) })
 }
 
 // page feeds one inbox page to the processor: a delta page (events since the checkpoint) or a
@@ -1097,6 +1131,11 @@ func (x *xChat) page(ctx context.Context, page *response.XChatInboxPage) error {
 		if keyErr == nil {
 			if err := x.proc.ResolveInboxItemFailures(ctx, item); err != nil {
 				return err
+			}
+			if x.proc.ConversationGapUnresolved(conv) {
+				if err := x.repairGap(ctx, conv); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1751,9 +1790,56 @@ func (x *xChat) onGap(ctx context.Context, conv, prev, cur string) error {
 		return nil
 	}
 	have := x.proc.ConversationSequenceID(conv)
-	if have != "" && !xSeqLess(have, prev) {
+	var err error
+	if have == "" || xSeqLess(have, prev) {
+		err = x.repair(ctx, conv, have, cur)
+	}
+	x.gapDone(conv, have, err)
+	return err
+}
+
+// repairGap: a snapshot catch-up handed over conv's inbox item while a gap of it is still
+// unresolved (a live repair failed, or its key was missing). The item is cut at the newest
+// message already sent (boundary), so what the chat missed before that is not in it: one page of
+// the chat fills it, from where the failed repair started, or the saved checkpoint if that is
+// later (no save passes an unresolved gap, so everything up to it was handled). The reference
+// connector does the same after an item syncs (xchat_reconnect.go 280-294, from the anchor
+// xchat_gap.go getOrLoadAnchor keeps). A repair that fails again keeps the chat unresolved, and
+// the checkpoint held, until the next catch-up or a live event of the chat repairs it.
+func (x *xChat) repairGap(ctx context.Context, conv string) error {
+	from := x.c.stateValue(xChatStateSeq)
+	x.mu.Lock()
+	if a := x.gapFrom[conv]; xSeqLess(from, a) {
+		from = a
+	}
+	x.mu.Unlock()
+	err := x.repair(ctx, conv, from, "")
+	x.gapDone(conv, from, err)
+	if err == nil {
+		x.proc.MarkConversationCaughtUp(conv)
 		return nil
 	}
+	if ctx.Err() != nil || x.c.stopping.Load() {
+		return err
+	}
+	x.c.log.Warn().Str("error", xErrDetail(err)).Msg("x chat gap repair failed in catch-up; checkpoint held")
+	return nil
+}
+
+// gapDone keeps where conv's first failed gap repair started, until a repair of it succeeds.
+func (x *xChat) gapDone(conv, from string, err error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	if err == nil {
+		delete(x.gapFrom, conv)
+	} else if _, ok := x.gapFrom[conv]; !ok {
+		x.gapFrom[conv] = from
+	}
+}
+
+// repair fetches one page of conv's newest events and sends what lies after have (up to cur, ""
+// all of them). An error leaves the gap unresolved.
+func (x *xChat) repair(ctx context.Context, conv, have, cur string) error {
 	thread := xThreadID(conv)
 	if !xValidThread(thread) || !x.member(thread) {
 		return nil
@@ -1795,7 +1881,7 @@ func (x *xChat) onGap(ctx context.Context, conv, prev, cur string) error {
 	if have != "" && pg.more && (pg.minSeq == "" || xSeqLess(have, pg.minSeq)) {
 		// The page did not reach back to have: events are still missing. The error keeps the
 		// gap unresolved (xchat_processor.go:683-692), so the checkpoint is not saved past it
-		// and the next reconnect's catch-up pages it.
+		// and the next reconnect's catch-up pages it (a delta) or repairs it again (repairGap).
 		return errors.New("x chat gap longer than one page")
 	}
 	return nil

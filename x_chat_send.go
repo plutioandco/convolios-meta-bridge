@@ -54,7 +54,8 @@ import (
 	"go.mau.fi/mautrix-twitter/pkg/twittermeow/methods"
 )
 
-// xChatNow is the clock send uses for a sent_at X did not give. A var for tests.
+// xChatNow is the clock send uses for a sent_at X did not give, and connected for down_s. A var
+// for tests.
 var xChatNow = time.Now
 
 // send sends one message into an X Chat conversation. The caller (xConn.Send) has already
