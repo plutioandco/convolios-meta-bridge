@@ -488,6 +488,17 @@ func (s *Safeguards) LockNewChats(until time.Time) {
 	s.mu.Unlock()
 }
 
+// HoldNewChats locks new chats for d, for a refusal that gave no end. A later end the provider
+// already gave (LockNewChats) stays.
+func (s *Safeguards) HoldNewChats(d time.Duration) {
+	s.mu.Lock()
+	if until := time.Now().Add(d); until.After(s.newChatsLockedUntil) {
+		s.newChatsLockedUntil = until
+		s.changed()
+	}
+	s.mu.Unlock()
+}
+
 func (s *Safeguards) Restrict(until time.Time) {
 	s.mu.Lock()
 	s.restrictedUntil = until

@@ -1552,10 +1552,13 @@ func waSendError(sg *Safeguards, channel string, err error) error {
 		switch {
 		case channel == "whatsapp" && code == "463":
 			sg.RecordRefusal()
-			sg.LockNewChats(time.Now().Add(24 * time.Hour))
+			sg.HoldNewChats(24 * time.Hour)
 			return &providerRefusal{reason: "whatsapp_reachout_timelock", err: err}
 		case channel == "whatsapp" && code == "475":
+			// The cap on new people, and the ack doesn't say when it ends. Without the lock the next
+			// queued first messages are each refused too, and the third refusal pauses replies as well.
 			sg.RecordRefusal()
+			sg.HoldNewChats(24 * time.Hour)
 			return &providerRefusal{reason: "whatsapp_new_contact_cap", err: err}
 		}
 		// 479 is "invalid stanza" (client.go); 403/405/406/500 on a message ack have no
