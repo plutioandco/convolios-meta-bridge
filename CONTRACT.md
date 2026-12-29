@@ -162,6 +162,25 @@ Start = live transports + import. `backfilled:false` -> first import of every co
 - A group not listed yet: `{members:[]}` (the stack offers who wrote there). A group the account left: `left:true`. A 1:1:
   `{none:true}`.
 
+### find_person `{account_id, by, value}` -> `{handle, name?, username?}` | `{none:true}` | `{none:true, closed:true, handle, name?, username?}` (ADDED 28 Dec)
+- Who an "@name" is, asked before a first message to someone the stack has never seen. `by` is `"username"`; `value` is
+  the name, with or without "@". Only an exact match, upper or lower case, is an answer. `handle` is what `send_message`
+  takes and their messages carry.
+- `closed`: there is such a person, and this account can't start a chat with them. `handle` is still there, for a chat
+  they already have.
+- X: the people search of "New message" (legacy REST), then x.com's own "may this account message them" (legacy REST,
+  `dm/permissions`). Someone already in the inbox, or the account itself, isn't asked about.
+- Instagram: the search box of "New message". LinkedIn: the profile by its name; anyone who isn't a first-degree
+  connection is `closed`, as LinkedIn refuses the message and a refusal counts towards the pause. When LinkedIn doesn't
+  say whether they are one, the answer is the person, and the send finds out.
+- One lookup, one person, because the user asked. Each request comes out of the account's read limit and never waits for
+  it: with none left, or the channel answering "too many", -32010 (`retry_after_ms`). The whole of it takes 25 s at most.
+  Other errors as a send. Channels with no lookup (WhatsApp, Messenger), and any other `by`: -32601.
+- `send_message` takes `to_person:true` (Instagram only, ignored elsewhere): `thread_id` is the person's id and the stack
+  knows of no chat with them. If Instagram has none either, a text goes to the person and Instagram makes the chat. A
+  file doesn't: it answers `instagram_thread_not_found`, as without the flag. Such a send counts as a new chat, whatever
+  `new_chat` says.
+
 ### Not in v1 (answer as the other channels do for "unsupported")
 react, edit, unsend (for everyone), set_mute, set_viewing (no-op), mark_read (no-op success), list_chats, fetch_latest, avatar.
 Accepting, declining or deleting a message request as its own action (a reply accepts, as on x.com; nothing else does).

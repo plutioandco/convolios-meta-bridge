@@ -34,6 +34,8 @@ type xtLeg struct {
 	upload  func(ctx context.Context, q *payload.UploadMediaQuery, data []byte) (*response.FinalizedUploadMediaResponse, error)
 	accept  func(ctx context.Context, id string) error
 	del     func(ctx context.Context, v *payload.DMMessageDeleteMutationVariables) (*response.DMMessageDeleteMutationResponse, error)
+	search  func(ctx context.Context, q payload.SearchQuery) (*response.SearchResponse, error)
+	may     func(ctx context.Context, q payload.GetDMPermissionsQuery) (*response.GetDMPermissionsResponse, error)
 
 	calls   []string
 	times   []time.Time
@@ -156,6 +158,28 @@ func (f *xtLeg) DeleteMessageForMe(ctx context.Context, v *payload.DMMessageDele
 		return nil, errXtNoNetwork
 	}
 	return fn(ctx, v)
+}
+
+func (f *xtLeg) Search(ctx context.Context, q payload.SearchQuery) (*response.SearchResponse, error) {
+	f.record("search:" + q.Query + ":" + string(q.ResultType))
+	f.mu.Lock()
+	fn := f.search
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, errXtNoNetwork
+	}
+	return fn(ctx, q)
+}
+
+func (f *xtLeg) GetDMPermissions(ctx context.Context, q payload.GetDMPermissionsQuery) (*response.GetDMPermissionsResponse, error) {
+	f.record("may:" + q.RecipientIDs)
+	f.mu.Lock()
+	fn := f.may
+	f.mu.Unlock()
+	if fn == nil {
+		return nil, errXtNoNetwork
+	}
+	return fn(ctx, q)
 }
 
 func (f *xtLeg) callList() []string {

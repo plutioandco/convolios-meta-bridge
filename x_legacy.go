@@ -36,6 +36,9 @@ type xLegacy interface {
 	AcceptConversation(ctx context.Context, conversationID string) error
 	// Only from DeleteForMe: the user's own "Delete for you" of a message in a chat without keys.
 	DeleteMessageForMe(ctx context.Context, variables *payload.DMMessageDeleteMutationVariables) (*response.DMMessageDeleteMutationResponse, error)
+	// Only from FindPerson: who the user wants to write to, by "@name", and whether they may.
+	Search(ctx context.Context, params payload.SearchQuery) (*response.SearchResponse, error)
+	GetDMPermissions(ctx context.Context, params payload.GetDMPermissionsQuery) (*response.GetDMPermissionsResponse, error)
 }
 
 var newXLegacy = func(c *twittermeow.Client) xLegacy { return c }

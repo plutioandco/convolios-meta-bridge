@@ -767,7 +767,7 @@ func (c *instagramConn) ids(ctx context.Context, thread string) (string, string,
 	if !c.sg.WaitRead(c.stop) {
 		return "", "", errors.New("stopped")
 	}
-	res, err := c.client.FetchThreadID(ctx, fbid)
+	res, err := igFetchThreadID(ctx, c.client, fbid)
 	if err != nil {
 		return "", "", err
 	}
@@ -806,11 +806,15 @@ func (c *instagramConn) send(ctx context.Context, p sendParams) (*SendResult, er
 	if err := metaFileTooLarge(p.Attachment, false); err != nil {
 		return nil, err
 	}
-	if err := c.sg.CheckSend(SendIntent{ThreadID: p.ThreadID, Text: p.Text, NewChat: p.newChat(c.isNewChat), Queued: p.Queued}); err != nil {
+	// A send that may start the chat (ToPerson) counts as a new one, whatever new_chat says.
+	if err := c.sg.CheckSend(SendIntent{ThreadID: p.ThreadID, Text: p.Text, NewChat: p.ToPerson || p.newChat(c.isNewChat), Queued: p.Queued}); err != nil {
 		return nil, err
 	}
 	igid, _, err := c.ids(ctx, p.ThreadID)
-	if err != nil {
+	// No chat with this person yet: the message goes to them and Instagram makes the chat, as the
+	// library's own bridge starts one (igconnector handlematrix.go). Text only: a file needs a chat.
+	toPerson := p.ToPerson && p.Attachment == nil && errors.Is(err, instameow.ErrThreadNotFound)
+	if err != nil && !toPerson {
 		var ns *notSent
 		if e := metaSendError("instagram", err); e != err || errors.As(err, &ns) {
 			return nil, e // known: not connected, thread not found, account check
@@ -822,10 +826,14 @@ func (c *instagramConn) send(ctx context.Context, p sendParams) (*SendResult, er
 		return c.sendMedia(ctx, p, igid)
 	}
 	req := &slidetypes.SendTextRequest{
-		IGThreadIGID:       &igid,
 		OfflineThreadingID: strconv.FormatInt(time.Now().UnixNano()>>10, 10),
 		Text:               slidetypes.SensitiveString{Value: p.Text},
 		SendAttribution:    ptr.Ptr("igd_web_chat_tab:in_thread"),
+	}
+	if toPerson {
+		req.RecipientIGIDs = []string{p.ThreadID}
+	} else {
+		req.IGThreadIGID = &igid
 	}
 	// Who is mentioned where (metaMentions), sent as the library's own bridge sends them
 	// (mautrix-meta msgconv/igconv/from-matrix.go). None leaves both empty, as before.
@@ -833,7 +841,7 @@ func (c *instagramConn) send(ctx context.Context, p sendParams) (*SendResult, er
 	if p.ReplyToID != "" {
 		req.ReplyToMessageID = &p.ReplyToID
 	}
-	resp, err := c.client.SendMessage(ctx, req)
+	resp, err := igSendText(ctx, c.client, req)
 	if err != nil {
 		return nil, err
 	}

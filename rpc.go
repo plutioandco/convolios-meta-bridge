@@ -170,6 +170,8 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		return call(raw, func(p resolveHandlesParams) (any, *rpcErr) { return b.ResolveHandles(ctx, p) })
 	case "group_members":
 		return call(raw, func(p groupInfoParams) (any, *rpcErr) { return b.GroupMembers(ctx, p) })
+	case "find_person":
+		return call(raw, func(p findPersonParams) (any, *rpcErr) { return b.FindPerson(ctx, p) })
 	case "export_store":
 		return call(raw, func(p beginEventsParams) (any, *rpcErr) { return b.ExportStore(ctx, p.AccountID) })
 	case "logout":

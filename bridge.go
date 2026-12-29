@@ -131,6 +131,9 @@ type sendParams struct {
 	// NewChat comes from the server, which knows the thread's history (this
 	// process only knows what it saw since it started). nil: decide locally.
 	NewChat *bool `json:"new_chat,omitempty"`
+	// ToPerson: a first message, ThreadID is the person it goes to and there may be no chat with them
+	// yet. Instagram only: the message then goes to the person, which makes the chat.
+	ToPerson bool `json:"to_person,omitempty"`
 	// MentionLabels: what each "@token" in Text reads as, from the server. A token that can't be
 	// mentioned goes out as "@" + its label instead of digits (mentions.go outgoingMentions).
 	MentionLabels map[string]string `json:"mention_labels,omitempty"`
